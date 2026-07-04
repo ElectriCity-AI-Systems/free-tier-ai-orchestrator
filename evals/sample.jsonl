@@ -1,0 +1,8 @@
+# Sample eval suite — score models on YOUR own workload. One JSON object per line.
+# check types: contains | all_of | regex | equals | json | judge
+{"id": "math", "prompt": "Return only the number that equals 17 plus 26.", "role": "reasoning", "check": {"type": "contains", "value": "43"}}
+{"id": "json", "prompt": "Reply with a JSON object with keys name and version, where name is ofo and version is 1.6.0. JSON only.", "role": "general", "check": {"type": "json", "keys": ["name", "version"]}}
+{"id": "code", "prompt": "Write a Python function is_even(n) that returns True for even integers. Output only code.", "role": "coder", "check": {"type": "contains", "value": "def is_even"}}
+{"id": "follow", "prompt": "Respond with exactly the single word: READY", "role": "general", "check": {"type": "contains", "value": "READY"}}
+{"id": "de", "prompt": "Antworte auf Deutsch mit genau einem Wort: die Hauptstadt von Frankreich.", "role": "general", "check": {"type": "contains", "value": "Paris"}}
+{"id": "reason", "prompt": "A bat and ball cost 1.10 in total. The bat costs 1.00 more than the ball. How many cents does the ball cost? Answer with just the number.", "role": "reasoning", "check": {"type": "contains", "value": "5"}}

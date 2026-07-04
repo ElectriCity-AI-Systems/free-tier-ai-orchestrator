@@ -13,6 +13,7 @@ the batch plan/ensemble/verify engine instead.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -142,6 +143,20 @@ def _build_parser() -> argparse.ArgumentParser:
                         "collaborate; free routes first, paid only as fallback "
                         "(sticky default: set OFO_DREAM_TEAM=1).")
 
+    e = p.add_argument_group("batch / eval")
+    e.add_argument("--batch", default=None, metavar="FILE",
+                   help="Run many goals from a JSONL file unattended (resumable, no side "
+                        "effects). Writes a JSON report (report.json or --output).")
+    e.add_argument("--eval", default=None, metavar="FILE",
+                   help="Score models on your own JSONL task suite (multi-sample). "
+                        "Writes markdown (eval-report.md or --output).")
+    e.add_argument("--eval-samples", type=int, default=None,
+                   help="Samples per (model, task) for --eval (default 3).")
+    e.add_argument("--eval-models", type=int, default=None,
+                   help="Candidate models evaluated by --eval (default 5).")
+    e.add_argument("--batch-concurrency", type=int, default=None,
+                   help="Parallel jobs for --batch (default 2).")
+
     o = p.add_argument_group("output")
     o.add_argument("-o", "--output", default=None, help="Write the final result to a file.")
     o.add_argument("-y", "--yes", action="store_true", help="Assume 'yes' for file writes.")
@@ -219,6 +234,12 @@ def _settings_from_args(args) -> Settings:
         s.free_only = True
     if args.dream_team or os.environ.get("OFO_DREAM_TEAM", "").strip().lower() in ("1", "true", "yes", "on"):
         s.dream_team = True
+    if args.eval_samples is not None:
+        s.eval_samples = max(1, args.eval_samples)
+    if args.eval_models is not None:
+        s.eval_models = max(1, args.eval_models)
+    if args.batch_concurrency is not None:
+        s.batch_concurrency = max(1, args.batch_concurrency)
     # output
     if args.max_tokens is not None:
         s.max_tokens = max(256, args.max_tokens)
@@ -281,6 +302,62 @@ def _setup_stats(settings, registry):
         return lb
     except Exception:
         return None
+
+
+def _run_eval(args, settings, client, registry, ui) -> int:
+    from .evals import EvalHarness, format_report, load_suite
+    try:
+        tasks = load_suite(args.eval)
+    except OSError as exc:
+        ui.error("Could not read eval suite: %s" % exc)
+        return 2
+    if not tasks:
+        ui.error("No tasks found in %s (need JSONL lines with a 'prompt')." % args.eval)
+        return 2
+    harness = EvalHarness(settings, client, registry, ui)
+    try:
+        report = harness.run(tasks, samples=settings.eval_samples)
+    except BudgetExceeded as exc:
+        ui.error(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        ui.error("Interrupted.")
+        return 130
+    md = format_report(report)
+    ui.plain(md)
+    out = settings.output_path or "eval-report.md"
+    try:
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(md + "\n")
+        ui.note("Wrote %s" % out)
+    except OSError as exc:
+        ui.warn("Could not write %s: %s" % (out, exc))
+    return 0
+
+
+def _run_batch(args, settings, client, registry, ui) -> int:
+    from .batch import BatchRunner, load_jobs
+    try:
+        jobs = load_jobs(args.batch)
+    except OSError as exc:
+        ui.error("Could not read job file: %s" % exc)
+        return 2
+    if not jobs:
+        ui.error("No jobs found in %s (need JSONL lines with a 'goal')." % args.batch)
+        return 2
+    out = settings.output_path or "report.json"
+    ui.note("Running %d job(s) -> %s (concurrency %d, pipeline mode, no side effects)."
+            % (len(jobs), out, settings.batch_concurrency))
+    runner = BatchRunner(settings, client, registry, ui)
+    try:
+        summary = runner.run(jobs, out, concurrency=settings.batch_concurrency)
+    except KeyboardInterrupt:
+        ui.error("Interrupted; partial results saved to %s." % out)
+        return 130
+    ui.rule("Batch summary")
+    ui.plain(json.dumps(summary, indent=2))
+    ui.note("Report written to %s" % out)
+    return 0 if summary.get("errors", 0) == 0 else 3
 
 
 def _run_pipeline(args, settings, client, registry, ui) -> int:
@@ -497,6 +574,10 @@ def main(argv=None) -> int:
         return 0
 
     try:
+        if args.eval:
+            return _run_eval(args, settings, client, registry, ui)
+        if args.batch:
+            return _run_batch(args, settings, client, registry, ui)
         if args.web:
             from .web import serve_web
             root = os.path.abspath(args.root or os.getcwd())

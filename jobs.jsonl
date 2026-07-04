@@ -1,0 +1,4 @@
+# Sample batch jobs — unattended, no side effects. One JSON object per line: {"id","goal"}.
+{"id": "readme", "goal": "Write a concise 5-line intro paragraph for a free-tier AI orchestrator CLI called ofo."}
+{"id": "regex", "goal": "Provide a Python regular expression that matches an ISO date (YYYY-MM-DD), plus one example that matches."}
+{"id": "haiku", "goal": "Write a haiku about open-source AI models collaborating on a free tier."}

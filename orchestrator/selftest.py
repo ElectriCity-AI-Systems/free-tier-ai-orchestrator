@@ -1075,6 +1075,51 @@ def _check_advisor_policy():
     assert regp.select_advisor(allow_paid=False) is None
 
 
+def _check_evals_and_batch():
+    """Eval harness scores deterministically; batch runner is resumable — all offline."""
+    import os
+    import tempfile
+    from .evals import EvalHarness, format_report, score_output
+    from .batch import BatchRunner
+
+    # (1) deterministic scoring primitives
+    assert score_output({"type": "contains", "value": "4"}, "answer is 4")[0] is True
+    assert score_output({"type": "regex", "value": r"\bREADY\b"}, "status: READY now")[0] is True
+    assert score_output({"type": "regex", "value": r"\bREADY\b"}, "the system is offline")[0] is False
+    assert score_output({"type": "json", "keys": ["a"]}, '{"a": 1}')[0] is True
+    assert score_output({"type": "equals", "value": "hi"}, "  hi ")[0] is True
+
+    # (2) eval harness over a fake client (no network); pass-rate + report render
+    reg = ModelRegistry(Settings(api_key="x"))
+    reg.load(FakeClient())
+    harness = EvalHarness(Settings(api_key="x"), FakeClient(), reg, _SilentUI())
+    tasks = [{"id": "t", "prompt": "say hi",
+              "check": {"type": "contains", "value": "Worker output"}}]
+    rep = harness.run(tasks, samples=2)
+    assert rep["rows"] and rep["rows"][0]["pass_rate"] == 100.0, rep["rows"]
+    assert rep["rows"][0]["samples"] == 2, rep["rows"]
+    assert "Eval report" in format_report(rep)
+
+    # (3) batch runner writes a report and RESUMES (skips finished ids)
+    work = tempfile.mkdtemp(prefix="ofo_batch_")
+    try:
+        out = os.path.join(work, "report.json")
+        fast = Settings(api_key="x", max_task_attempts=1, enable_ensemble=False,
+                        refine_passes=0, verify_finish=False, advisor_escalation=False)
+        runner = BatchRunner(fast, FakeClient(), reg, _SilentUI())
+        jobs = [{"id": "j1", "goal": "do a thing"}, {"id": "j2", "goal": "do another"}]
+        summ = runner.run(jobs, out, concurrency=1)
+        assert summ["completed"] == 2, summ
+        with open(out, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        assert len(saved["results"]) == 2, saved
+        # a second run with one new job resumes: j1/j2 preserved, only j3 runs
+        summ2 = runner.run(jobs + [{"id": "j3", "goal": "third"}], out, concurrency=1)
+        assert summ2["completed"] == 3, summ2
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run_self_tests(ui) -> int:
     checks = [
         ("json extraction", _check_json_extraction),
@@ -1112,6 +1157,7 @@ def run_self_tests(ui) -> int:
         ("model leaderboard persistence", _check_leaderboard),
         ("call telemetry (tokens/tok-s/savings)", _check_call_telemetry),
         ("advisor policy (free-first, no silent paid)", _check_advisor_policy),
+        ("evals + batch runner (offline)", _check_evals_and_batch),
         ("agent loop (fake client)", _check_agent_loop),
         ("full pipeline (fake client)", _check_full_pipeline),
     ]

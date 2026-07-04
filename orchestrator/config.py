@@ -184,6 +184,11 @@ class Settings:
     enable_stats: bool = True         # persist a cross-session model leaderboard
     stats_path: str = ""              # resolved to ~/.ofo/leaderboard.json if empty
 
+    # --- batch / eval ---
+    eval_samples: int = 3             # samples per (model, task) in --eval
+    eval_models: int = 5              # candidate models evaluated in --eval
+    batch_concurrency: int = 2        # parallel jobs in --batch
+
     # --- io / behaviour ---
     output_path: Optional[str] = None
     assume_yes: bool = False
