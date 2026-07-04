@@ -388,6 +388,7 @@ def _check_tools():
                      root=root, auto_approve=True, allow_bash=False)
         assert "run_bash" not in tb.names(), "bash should be disabled"
         assert "consult_models" not in tb.names(), "consult tool needs a callback"
+        assert "web_search" not in tb.names(), "web tools need a browser bridge"
         assert "master_audio" in tb.names(), "audio mastering tool should be available"
 
         r = tb.run("write_file", {"path": "a.txt", "content": "hello world"})
@@ -419,6 +420,53 @@ def _check_tools():
         tb.run("write_file", {"path": "big.txt", "content": "x" * 200})
         r = tb.run("read_file", {"path": "big.txt"})
         assert "truncated" in r.output, r.output
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _check_browser_web_tools():
+    root = tempfile.mkdtemp(prefix="ofo_webtools_")
+    calls = []
+
+    def fake_browser(command, timeout=30.0):
+        calls.append((command, timeout))
+        return {"ok": True, "output": {"received": command}}
+
+    try:
+        tb = ToolBox(Settings(api_key="x"), _SilentUI(), root=root,
+                     auto_approve=True, allow_bash=False,
+                     browser_bridge=fake_browser)
+        for name in ("browser_tabs", "browser_find_tab", "web_search",
+                     "web_extract", "web_crawl"):
+            assert name in tb.names(), tb.names()
+            assert name in tb.spec(), tb.spec()
+
+        r = tb.run("browser_find_tab", {"query": "bing webmaster"})
+        assert r.ok, r.output
+        assert calls[-1][0]["op"] == "find_tab", calls[-1]
+        assert calls[-1][0]["query"] == "bing webmaster", calls[-1]
+
+        r = tb.run("web_search", {"query": "open source LLM orchestration", "limit": 3})
+        assert r.ok, r.output
+        assert calls[-1][0]["op"] == "search", calls[-1]
+        assert calls[-1][0]["query"] == "open source LLM orchestration", calls[-1]
+        assert calls[-1][0]["limit"] == 3, calls[-1]
+
+        r = tb.run("web_extract", {"url": "https://example.com", "selector": "main"})
+        assert r.ok, r.output
+        assert calls[-1][0]["op"] == "extract", calls[-1]
+        assert calls[-1][0]["url"] == "https://example.com", calls[-1]
+
+        r = tb.run("web_crawl", {"url": "https://example.com", "max_pages": 2,
+                                 "depth": 1, "same_domain": "false"})
+        assert r.ok, r.output
+        assert calls[-1][0]["op"] == "crawl", calls[-1]
+        assert calls[-1][0]["urls"] == ["https://example.com"], calls[-1]
+        assert calls[-1][0]["max_pages"] == 2, calls[-1]
+        assert calls[-1][0]["same_domain"] is False, calls[-1]
+
+        r = tb.run("web_search", {"query": ""})
+        assert not r.ok and "query" in r.output, r.output
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -756,6 +804,12 @@ def _check_normalize_action():
     a = agents.normalize_action({"tool": "master_audio", "path": "in.wav",
                                  "output": "out.wav", "profile": "tunecore"})
     assert a["args"]["output"] == "out.wav" and a["args"]["profile"] == "tunecore"
+    a = agents.normalize_action({"tool": "web_search", "query": "latest docs",
+                                 "engine": "duckduckgo", "limit": 5})
+    assert a["args"]["query"] == "latest docs" and a["args"]["limit"] == 5
+    a = agents.normalize_action({"tool": "web_crawl", "url": "https://example.com",
+                                 "max_pages": 2, "same_domain": True})
+    assert a["args"]["url"] == "https://example.com" and a["args"]["max_pages"] == 2
     assert agents.normalize_action({"thought": "no tool here"}) is None
 
 
@@ -902,12 +956,42 @@ def _check_leaderboard():
 # --------------------------------------------------------------------------- #
 # Runner
 # --------------------------------------------------------------------------- #
+def _check_model_alias_recognition():
+    """2026 open-frontier model ids are scored/tagged offline (no network)."""
+    from .registry import (_base_score, _tags_for, DEFAULT_SCORE,
+                           ROLE_CODER, ROLE_GENERAL, ROLE_REASONING)
+    # Specific aliases beat the generic family score, in both the dot and the
+    # Fireworks "p" spellings.
+    expect = {
+        "zai-org/GLM-5.2": 92,
+        "accounts/fireworks/models/glm-5p2": 92,
+        "moonshotai/Kimi-K2.7-Code": 91,
+        "kimi-k2.7-preview": 91,
+        "MiniMaxAI/MiniMax-M3": 90,
+        "Qwen/Qwen3.7-Plus": 92,
+        "accounts/fireworks/models/qwen3p7-plus": 92,
+    }
+    for mid, score in expect.items():
+        got = _base_score(mid)
+        assert got == score, "%s -> %d != %d" % (mid, got, score)
+        tags = _tags_for(mid)
+        assert ROLE_CODER in tags and ROLE_REASONING in tags, (mid, sorted(tags))
+    # Generic family is still recognised, and ranks below the specialised alias.
+    assert _base_score("glm-5-air") == 88 < _base_score("glm-5.2")
+    assert _base_score("kimi-k2-0905-preview") == 89 < _base_score("kimi-k2.7")
+    # Unknown ids never hard-fail: still a usable score + a general tag.
+    unknown = "some-brand-new-llm-2027"
+    assert _base_score(unknown) == DEFAULT_SCORE
+    assert ROLE_GENERAL in _tags_for(unknown)
+
+
 def run_self_tests(ui) -> int:
     checks = [
         ("json extraction", _check_json_extraction),
         ("plan parsing", _check_plan_parsing),
         ("verdict parsing", _check_verdict_parsing),
         ("registry filter/select", _check_registry),
+        ("model alias recognition (2026 open models)", _check_model_alias_recognition),
         ("multi-provider registry", _check_multi_provider_registry),
         ("openrouter zero-price filter", _check_openrouter_catalogue_filter),
         ("godmode api provider adapters", _check_godmode_api_provider_adapters),
@@ -925,6 +1009,7 @@ def run_self_tests(ui) -> int:
         ("godmode fanout", _check_godmode_fanout),
         ("godmode all models/auth isolation", _check_godmode_all_models_and_auth_isolation),
         ("tools (sandbox/read/write/edit)", _check_tools),
+        ("browser web tools", _check_browser_web_tools),
         ("model consultation tool", _check_consult_models_tool),
         ("godmode panel diversity", _check_godmode_diversity),
         ("consult_models default cap", _check_consult_default_cap),

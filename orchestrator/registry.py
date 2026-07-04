@@ -37,12 +37,32 @@ QUALITY_TABLE = [
     ("gpt-4.1", 92, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("gpt-4o", 91, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("qwen3-coder", 91, {ROLE_CODER, ROLE_GENERAL, ROLE_REASONING}),
+    # --- 2026 open-frontier families -------------------------------------- #
+    # Recognition is soft substring matching and the FIRST match wins, so keep
+    # specific ids ABOVE the generic ones. New models score via these aliases
+    # with no network call; an id that turns out unavailable simply rotates out
+    # (never a hard failure). Both dot ("glm-5.2") and Fireworks "p"
+    # ("glm-5p2") spellings are covered.
+    ("qwen3.7-plus", 92, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("qwen-3.7-plus", 92, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("qwen3p7-plus", 92, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("qwen3.7", 90, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("qwen3p7", 90, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("qwen3", 89, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("qwen-2.5-coder", 88, {ROLE_CODER, ROLE_GENERAL}),
     ("qwen2.5-coder", 88, {ROLE_CODER, ROLE_GENERAL}),
-    ("kimi", 88, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("glm-5.2", 92, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("glm-5p2", 92, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("glm-5", 88, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("glm-4.6", 86, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("kimi-k2.7-code", 91, {ROLE_CODER, ROLE_GENERAL, ROLE_REASONING}),
+    ("kimi-k2p7-code", 91, {ROLE_CODER, ROLE_GENERAL, ROLE_REASONING}),
+    ("kimi-k2.7", 91, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("kimi-k2p7", 91, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("kimi-k2", 89, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("kimi", 88, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("minimax-m3", 90, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("minimax", 84, {ROLE_GENERAL, ROLE_REASONING}),
     ("gpt-oss-120b", 87, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("llama-4", 88, {ROLE_GENERAL, ROLE_REASONING}),
     ("llama-3.3-70b", 86, {ROLE_GENERAL, ROLE_REASONING}),
@@ -63,6 +83,12 @@ QUALITY_TABLE = [
 ]
 
 DEFAULT_SCORE = 60
+
+# Dream-team mode: focus the pool on the four big labs and prefer free routes,
+# escalating to paid only as a fallback.
+DREAM_TEAM_FAMILIES = ("gpt", "claude", "gemini", "kimi", "moonshot")
+_PAID_DIRECT_PROVIDERS = ("openai", "anthropic")
+DREAM_TEAM_PAID_PENALTY = 15.0
 
 # Capability hints derived straight from the model id, so unknown but
 # clearly-named models still get routed sensibly.
@@ -121,6 +147,22 @@ def _is_free(model: dict) -> bool:
     except (TypeError, ValueError):
         return False
     return prompt == 0.0 and completion == 0.0
+
+
+def _is_paid_route(m) -> bool:
+    """Best-effort: does actually *using* this model cost money?
+
+    The direct OpenAI/Anthropic APIs have no free tier, so anything served
+    through them is billed. OpenRouter routes are free only when the id ends in
+    ``:free``; a ``credits`` tier is paid. Gemini/Moonshot keep a free quota.
+    """
+    if m.provider in _PAID_DIRECT_PROVIDERS:
+        return True
+    if m.free_kind == "credits":
+        return True
+    if m.provider == "openrouter" and not m.id.endswith(":free"):
+        return True
+    return False
 
 
 def _base_score(model_id: str) -> int:
@@ -207,6 +249,11 @@ class ModelRegistry:
                 "No free/free-tier models were discovered. Set at least one provider "
                 "API key or check your account/region."
             )
+        if self.s.dream_team:
+            focused = [mi for mi in free
+                       if any(fam in (mi.upstream_id or mi.id).lower() for fam in DREAM_TEAM_FAMILIES)]
+            if focused:
+                free = focused
         free.sort(key=lambda mi: (mi.base_score, mi.context_length), reverse=True)
         self._models = free
         return free
@@ -237,6 +284,8 @@ class ModelRegistry:
             sc += 1.0
         elif m.free_kind == "credits":
             sc -= 1.0  # mild; reliability is handled by per-call vendor failover
+        if self.s.dream_team and _is_paid_route(m):
+            sc -= DREAM_TEAM_PAID_PENALTY  # free routes drive; paid is the fallback
         h = self._health.get(m.id)
         if h:
             sc += min(h.successes, 5) * 0.5

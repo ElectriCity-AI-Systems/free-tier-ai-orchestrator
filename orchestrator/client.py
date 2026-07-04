@@ -88,6 +88,12 @@ FALLBACK_MODELS: Dict[str, Sequence[Tuple[str, int, str]]] = {
     # Dynamic model discovery is preferred. These conservative fallbacks keep a
     # provider usable when its model-list endpoint is temporarily unavailable.
     "fireworks": (
+        # 2026 open-frontier families. Best-effort ids: dynamic discovery is
+        # preferred, and an unknown/unavailable id simply rotates out.
+        ("accounts/fireworks/models/glm-5p2", 200000, "GLM 5.2"),
+        ("accounts/fireworks/models/minimax-m3", 1000000, "MiniMax M3"),
+        ("accounts/fireworks/models/qwen3p7-plus", 262144, "Qwen 3.7 Plus"),
+        ("accounts/fireworks/models/kimi-k2p7-code", 262144, "Kimi K2.7 Code"),
         ("accounts/fireworks/models/kimi-k2-instruct-0905", 131072, "Kimi K2 Instruct"),
         ("accounts/fireworks/models/deepseek-r1", 160000, "DeepSeek R1"),
         ("accounts/fireworks/models/llama-v3p3-70b-instruct", 128000, "Llama 3.3 70B Instruct"),
@@ -95,6 +101,8 @@ FALLBACK_MODELS: Dict[str, Sequence[Tuple[str, int, str]]] = {
         ("accounts/fireworks/models/llama-v3p1-8b-instruct", 128000, "Llama 3.1 8B Instruct"),
     ),
     "moonshot": (
+        ("kimi-k2.7-code-preview", 262144, "Kimi K2.7 Code"),
+        ("kimi-k2.7-preview", 262144, "Kimi K2.7"),
         ("kimi-k2-0905-preview", 262144, "Kimi K2 0905"),
         ("kimi-k2-turbo-preview", 262144, "Kimi K2 Turbo"),
         ("moonshot-v1-128k", 131072, "Moonshot v1 128k"),
@@ -122,12 +130,18 @@ FALLBACK_MODELS: Dict[str, Sequence[Tuple[str, int, str]]] = {
         ("sonar-deep-research", 128000, "Sonar Deep Research"),
     ),
     "together": (
+        ("zai-org/GLM-5.2", 200000, "GLM 5.2"),
+        ("MiniMaxAI/MiniMax-M3", 1000000, "MiniMax M3"),
+        ("Qwen/Qwen3.7-Plus", 262144, "Qwen 3.7 Plus"),
+        ("moonshotai/Kimi-K2.7-Code", 262144, "Kimi K2.7 Code"),
         ("deepseek-ai/DeepSeek-R1", 163840, "DeepSeek R1"),
         ("Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8", 131072, "Qwen3 Coder"),
         ("meta-llama/Llama-3.3-70B-Instruct-Turbo", 131072, "Llama 3.3 70B Turbo"),
         ("mistralai/Mistral-Small-24B-Instruct-2501", 32768, "Mistral Small"),
     ),
     "huggingface": (
+        ("zai-org/GLM-5.2", 200000, "GLM 5.2"),
+        ("MiniMaxAI/MiniMax-M3", 1000000, "MiniMax M3"),
         ("deepseek-ai/DeepSeek-R1", 163840, "DeepSeek R1"),
         ("openai/gpt-oss-120b", 131072, "GPT OSS 120B"),
         ("Qwen/Qwen3-Coder-480B-A35B-Instruct", 131072, "Qwen3 Coder"),
