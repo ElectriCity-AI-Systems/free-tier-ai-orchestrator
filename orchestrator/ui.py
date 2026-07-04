@@ -267,7 +267,8 @@ class UI:
 
     def agent_usage(self, requests: int, cache_hits: int,
                     models: List[str], elapsed: float,
-                    tokens: int = 0, saved_usd: float = 0.0) -> None:
+                    tokens: int = 0, saved_usd: float = 0.0,
+                    advisor_escalations: int = 0) -> None:
         uniq = sorted({m.replace("cache:", "") for m in models})
         extra = ((" · %d cache hit%s" % (cache_hits, "" if cache_hits == 1 else "s"))
                  if cache_hits else "")
@@ -277,6 +278,9 @@ class UI:
             tel += " · %s tok (~%.0f tok/s)" % ("{:,}".format(int(tokens)), tok_s)
         if saved_usd:
             tel += " · ~$%.2f saved vs frontier (est.)" % saved_usd
+        if advisor_escalations:
+            tel += " · %d advisor escalation%s" % (
+                advisor_escalations, "" if advisor_escalations == 1 else "s")
         self._print(self._c("  ◷ %d request%s%s · %.1fs%s · %s" % (
             requests, "" if requests == 1 else "s", extra, elapsed, tel,
             ", ".join(uniq[:4]) or "-"), "dim"))

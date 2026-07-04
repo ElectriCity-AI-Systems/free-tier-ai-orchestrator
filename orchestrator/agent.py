@@ -148,7 +148,8 @@ class Agent:
         tokens = self.router.tokens_out - tok0
         saved = self.router.saved_usd - sav0
         self.ui.agent_usage(reqs, hits, models, time.monotonic() - t0,
-                            tokens=tokens, saved_usd=saved)
+                            tokens=tokens, saved_usd=saved,
+                            advisor_escalations=self.router.advisor_consults)
 
     # -- main loop --------------------------------------------------------- #
     def handle(self, user_input: str) -> str:

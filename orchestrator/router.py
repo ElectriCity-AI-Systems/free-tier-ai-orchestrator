@@ -67,6 +67,7 @@ class ModelRouter:
         self.tokens_out = 0
         self.saved_usd = 0.0        # estimated, vs a frontier baseline (free calls only)
         self.advisor_consults = 0   # times an escalation advisor answered
+        self.call_log: List[dict] = []
 
     # -- telemetry --------------------------------------------------------- #
     @staticmethod
@@ -79,7 +80,16 @@ class ModelRouter:
             completion = est_c if completion is None else completion
         return int(prompt), int(completion)
 
-    def _account(self, prompt_tokens: int, completion_tokens: int, paid: bool) -> None:
+    def _account(self, prompt_tokens: int, completion_tokens: int, paid: bool,
+                 model_id: str = "", latency: float = 0.0) -> None:
+        info = None
+        if model_id:
+            for m in self.registry.models:
+                if m.id == model_id:
+                    info = m
+                    break
+        tok_s = (completion_tokens / latency) if latency > 0 and completion_tokens else 0.0
+        saved = 0.0 if paid else _savings_usd(prompt_tokens, completion_tokens)
         with self._tel_lock:
             self.calls += 1
             self.tokens_in += int(prompt_tokens or 0)
@@ -88,7 +98,20 @@ class ModelRouter:
                 self.paid_calls += 1  # never counted as "saved"; no invented cost
             else:
                 self.free_calls += 1
-                self.saved_usd += _savings_usd(prompt_tokens, completion_tokens)
+                self.saved_usd += saved
+            self.call_log.append({
+                "model": model_id,
+                "provider": getattr(info, "provider", ""),
+                "free_kind": getattr(info, "free_kind", "unknown"),
+                "latency": round(float(latency or 0.0), 3),
+                "tokens_in": int(prompt_tokens or 0),
+                "tokens_out": int(completion_tokens or 0),
+                "tok_s": round(tok_s, 2) if tok_s else None,
+                "paid": bool(paid),
+                "saved_usd_estimated": round(saved, 6),
+            })
+            if len(self.call_log) > 100:
+                self.call_log = self.call_log[-100:]
 
     def telemetry(self) -> dict:
         """Aggregated, best-effort session telemetry for the UIs / /api/stats."""
@@ -102,7 +125,9 @@ class ModelRouter:
                 "tokens_in": self.tokens_in,
                 "tokens_out": self.tokens_out,
                 "saved_usd": round(self.saved_usd, 4),
+                "advisor_consults": self.advisor_consults,
                 "models_used": sorted({m.replace("cache:", "") for m in self.models_used}),
+                "recent_calls": list(self.call_log[-20:]),
             }
 
     # -- cache helpers ----------------------------------------------------- #
@@ -161,7 +186,7 @@ class ModelRouter:
                 latency = time.monotonic() - started
                 p_tok, c_tok = self._tokens_from(usage, messages, text)
                 self.registry.reward(model.id, latency=latency, tokens=c_tok)
-                self._account(p_tok, c_tok, _is_paid_route(model))
+                self._account(p_tok, c_tok, _is_paid_route(model), model.id, latency)
                 self.models_used.append(model.id)
                 if key is not None:
                     self._cache_put(key, (text, model.id))
@@ -203,7 +228,7 @@ class ModelRouter:
             latency = time.monotonic() - started
             p_tok, c_tok = self._tokens_from(usage, messages, text)
             self.registry.reward(model_id, latency=latency, tokens=c_tok)
-            self._account(p_tok, c_tok, paid=False)  # ensembles draw the free pool
+            self._account(p_tok, c_tok, paid=False, model_id=model_id, latency=latency)  # ensembles draw the free pool
             self.models_used.append(model_id)
             return text
         except RateLimited as exc:
@@ -240,7 +265,7 @@ class ModelRouter:
                 latency = time.monotonic() - started
                 p_tok, c_tok = self._tokens_from(usage, messages, text)
                 self.registry.reward(model.id, latency=latency, tokens=c_tok)
-                self._account(p_tok, c_tok, _is_paid_route(model))
+                self._account(p_tok, c_tok, _is_paid_route(model), model.id, latency)
                 self.models_used.append(model.id)
                 self.advisor_consults += 1
                 return text, model.id

@@ -73,7 +73,11 @@ to install:
 - **Approve from the browser** — file writes and shell commands pop an Approve/Deny
   modal; toggle **Auto-approve** for hands-free runs (destructive commands still ask).
 - **Live sidebar** — providers, per-role routing, the learned model leaderboard, and
-  a usage HUD (requests · cache hits · elapsed · models used).
+  a usage HUD (requests · cache hits · tok/s when available · estimated savings ·
+  advisor escalations · models used).
+- **Top free model team** — the active dynamic free/free-tier worker team, current
+  model, free advisor and degraded-team status when fewer than 10 verified free
+  routes are healthy.
 - The agent operates on the folder you launched it in, sandboxed to it.
 
 It runs on `127.0.0.1` only (not exposed to the network).
@@ -107,6 +111,31 @@ errors, so one throttled free model never stalls the run. Before the agent is
 allowed to `finish`, a second model verifies the work against your goal — that
 cross-model check is how the team pushes to actually *complete* the task instead
 of stopping early.
+
+---
+
+## What's new in v1.6 — free-team innovation layer
+
+- **Worker-advisor routing.** Workers stay free/free-tier first. The advisor is a
+  stronger free model by default; paid/frontier advisor use is only allowed with
+  explicit `--advisor-mode opt-in-frontier` and never happens silently.
+- **Dynamic Top-10 free model team.** `--show-model-team` builds roles from the
+  current provider catalogues, filters out paid/credit/unknown-cost routes, scores
+  healthy no-cost models, and shows degraded status when fewer than 10 are usable.
+- **Workload evals and batch jobs.** `--eval evals/sample.jsonl` and
+  `--batch jobs.jsonl` run JSONL suites and report score, status, model, latency,
+  requests and estimated savings.
+- **Telemetry/savings.** Per-call telemetry tracks request count, cache hits,
+  model/provider, tokens/sec when usage data exists, advisor escalations, and
+  best-effort estimated savings versus a coarse frontier baseline.
+- **Bilingual Firefox extension.** Panel, popup and options support EN/DE with
+  browser-locale auto-detection and a manual language switch in options.
+- **Safer local API.** The backend stays bound to `127.0.0.1`; CORS now allows the
+  local UI and `moz-extension://` origins while blocking arbitrary websites from
+  POSTing to the local backend.
+
+Claims stay deliberately modest: savings are estimated, telemetry is best-effort,
+and the default remains free-first.
 
 ---
 
@@ -207,6 +236,9 @@ ofo --list-models
 ./run.sh --godmode-providers              # show GodMode webapp -> CLI provider mapping
 ./run.sh --list-models                     # show discovered models + routing
 ./run.sh --providers openrouter,gemini --list-models
+./run.sh --show-model-team                 # show the active Top-10 free team
+./run.sh --eval evals/sample.jsonl         # run workload evals -> eval-report.md
+./run.sh --batch jobs.jsonl                # run batch jobs -> report.json
 ```
 
 Equivalently: `python3 -m orchestrator ...`.
@@ -235,6 +267,9 @@ Type a goal, or use a slash-command:
 | `run_bash` | run a shell command | yes (always for destructive ones) |
 | `consult_models` | ask a diverse panel of models (default 8; `--consult-cap` / `max_models` to widen) then synthesize | yes |
 | `master_audio` | create a TuneCore/streaming-ready WAV master with `ffmpeg` | yes |
+| `browser_tabs` / `browser_find_tab` / `browser_read` | inspect or find open browser tabs when `ofo --web` is paired with the Firefox extension | no |
+| `web_search` / `web_extract` / `web_crawl` | search, read and crawl real webpages through the attached browser/extension | yes when navigation is needed |
+| `browser_open` / `browser_fill` / `browser_click` / `browser_wait` / `browser_eval` | operate websites through the attached browser/extension | yes |
 | `finish` | declare the goal done | — |
 
 ### Useful flags
@@ -244,11 +279,18 @@ Type a goal, or use a slash-command:
 | `--no-bash` | disable the shell tool entirely |
 | `--allow-outside` | permit file access outside the working dir (off by default) |
 | `--root DIR` | run the agent in a different directory |
-| `--max-steps N` | cap tool-actions per goal (default 25) |
+| `--max-steps N` | cap tool-actions per goal (default 200) |
 | `--no-verify` | skip the cross-model completion check |
 | `--role coder` | bias the driver toward coding models |
 | `--max-requests N` | hard cap on total API calls (runaway guard, default 200) |
 | `--providers a,b` | use only selected providers for this run |
+| `--free-only` | strict zero-price / free-API-tier catalogue filtering |
+| `--auto-free-team` | build the dynamic free-model team (default on; useful with `--show-model-team`) |
+| `--team-size N` | free-model team size, up to the 10 built-in collaboration roles |
+| `--refresh-model-team` | run lightweight capability probes before ranking the team |
+| `--show-model-team` | print selected models, roles, scores, health, tier and fallbacks |
+| `--advisor-mode default-free\|free-only\|opt-in-frontier` | advisor source policy; paid/frontier is explicit opt-in only |
+| `--advisor-model ID` | prefer a matching advisor model when allowed by policy |
 | `--no-cache` | disable the deterministic response cache |
 | `--no-stats` | don't read/write the cross-session model leaderboard |
 | `--godmode` | send one prompt to several diverse models in parallel |
@@ -258,6 +300,26 @@ Type a goal, or use a slash-command:
 | `-o FILE` | also save the final summary to a file |
 
 Info commands: `--list-models`, `--stats` (learned leaderboard), `--self-test`.
+
+## Batch and eval
+
+Batch jobs are local JSONL, one object per line:
+
+```json
+{"id": "readme", "goal": "Write a concise intro paragraph."}
+```
+
+Run:
+
+```bash
+./run.sh --batch jobs.jsonl --output report.json
+./run.sh --eval evals/sample.jsonl --output eval-report.md
+```
+
+Eval JSONL accepts `id`, `goal` or `prompt`, `role`, and optional deterministic
+`check` rules (`contains`, `all_of`, `regex`, `equals`, `json`, `judge`). The
+reports feed the learned leaderboard so routing optimizes for your real workload
+instead of public benchmark theatre.
 
 ## GodMode-style fanout (`--godmode`)
 
@@ -313,15 +375,18 @@ sessions because their DOM/login flows are brittle and not API-stable.
   the agent can call `consult_models`. It fans out across the currently healthy
   model registry and is bounded by `--max-requests`, reserving budget for a
   synthesized consensus.
+- **Browser research/control**: with `ofo --web` plus the Firefox extension open,
+  the agent can call `web_search`, `web_extract`, `web_crawl` and `browser_*`
+  tools. Navigation, clicking, filling, JS evaluation and crawls stay behind the
+  same approval flow; CAPTCHAs, logins, paywalls and consent gates remain user
+  actions.
 - **API key** is read from the environment / `.env`, never logged.
 - **Rate-limit aware**: respects `Retry-After`, backs off with jitter, and
   rotates to other models instead of hammering one quota pool.
-- **Free-tier aware**: OpenRouter models are filtered for zero prompt/completion
-  price. Gemini defaults to Flash-family `generateContent` models. OpenAI,
-  Anthropic, Perplexity, Fireworks, Together, Hugging Face and Replicate are
-  treated as API/credit-backed providers when you supply a key; check each
-  provider dashboard because the CLI cannot see whether credits have been
-  exhausted or billing is enabled.
+- **Free-tier aware**: automatic workers and the Top-10 team use only verified
+  zero-price / free-API-tier / local routes. Credit-backed, paid and unknown-cost
+  routes are not selected silently. Paid/frontier advisor use requires explicit
+  `--advisor-mode opt-in-frontier`.
 - **Hard budgets**: a global request cap (`--max-requests`), a per-goal step
   limit, and a per-command timeout make runaway impossible.
 - **Bounded output**: tool results are size-capped so a huge file or command
@@ -373,6 +438,7 @@ orchestrator/
   client.py        std-lib multi-provider client/adapters
   registry.py      free/free-tier model discovery, scoring, health, selection
   router.py        per-role model selection + rotation (shared)
+  team.py          dynamic Top-10 free-model team roles + API payloads
   godmode.py       GodMode-style parallel multi-model fanout + synthesis
   tools.py         sandboxed file/shell tools with permission gating
   agent.py         the interactive ReAct tool-use loop  ← the CLI "like Claude Code"
@@ -381,6 +447,8 @@ orchestrator/
   orchestrator.py  batch pipeline: plan → execute → aggregate → verify
   ui.py            terminal UI (rich if available, plain fallback)
   cli.py           argument parsing & main()
+  batch.py         JSONL batch runner
+  evals.py         workload eval harness
   selftest.py      offline tests (run with --self-test)
 ```
 
@@ -396,3 +464,14 @@ manual fallbacks, for example `TOGETHER_MODELS=model|131072|Display Name`.
 
 > The curated quality table in `registry.py` is only a *prior*; live provider
 > catalogues and the learned leaderboard decide what the CLI tries first.
+
+## Release packaging
+
+Build a source tarball with secrets and generated files excluded:
+
+```bash
+scripts/package_release.sh
+```
+
+The package excludes `.env`, `.git`, `__pycache__` and `*.pyc`. Keep provider
+keys only in your environment or local config, never in extension storage.
