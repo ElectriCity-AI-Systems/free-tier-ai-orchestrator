@@ -37,6 +37,14 @@ MOONSHOT_BASE_URL = os.environ.get(
 APP_REFERER = "https://github.com/local/openrouter-free-orchestrator"
 APP_TITLE = "Free-Tier AI Orchestrator"
 
+# Rough frontier-API reference prices (USD per 1M tokens), used ONLY for the
+# best-effort "saved vs. frontier" estimate. These are deliberately coarse
+# order-of-magnitude figures for a GPT-5.5 / Claude-Opus-class model — never
+# provider-exact — so every figure derived from them is labelled "estimated".
+FRONTIER_REF_INPUT_USD = 5.0
+FRONTIER_REF_OUTPUT_USD = 15.0
+FRONTIER_REF_NAME = "frontier (GPT-5.5 / Claude-Opus class)"
+
 API_KEY_ENV = "OPENROUTER_API_KEY"
 PROVIDER_KEY_ENVS = {
     "openrouter": API_KEY_ENV,
@@ -118,6 +126,7 @@ class Settings:
     enabled_providers: str = ""       # comma-separated, empty means all keyed providers
     provider_model_limit: int = 160   # per provider; keeps huge catalogues manageable
     free_only: bool = False           # only zero-price / free-API-tier models (no paid credits)
+    dream_team: bool = False          # focus GPT/Claude/Gemini/Kimi; free routes first, paid fallback
 
     # --- networking / safety rails ---
     max_concurrency: int = 3          # simultaneous in-flight requests
@@ -138,10 +147,11 @@ class Settings:
     # --- generation ---
     temperature: float = 0.4
     max_tokens: int = 2048
+    prefer_fast: bool = False         # --fast: bias routing toward high tok/s models
 
     # --- agent (interactive tool-use) mode ---
     agent_role: str = "reasoning"     # driver role for the agent loop
-    max_steps: int = 25               # max tool-actions per goal (loop guard)
+    max_steps: int = 200              # max tool-actions per goal (loop guard)
     verify_finish: bool = True        # cross-model check before accepting "finish"
     allow_bash: bool = True           # expose the run_bash tool
     allow_outside: bool = False       # allow file access outside the working dir

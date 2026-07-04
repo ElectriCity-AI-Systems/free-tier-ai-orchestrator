@@ -79,7 +79,7 @@ def _build_parser() -> argparse.ArgumentParser:
     a.add_argument("--allow-outside", action="store_true",
                    help="Allow file access outside the working directory.")
     a.add_argument("--max-steps", type=int, default=None,
-                   help="Max tool-actions per goal (default 25).")
+                   help="Max tool-actions per goal (default 200).")
     a.add_argument("--no-verify", action="store_true",
                    help="Don't run the cross-model check before finishing.")
     a.add_argument("--role", choices=[ROLE_REASONING, ROLE_CODER, ROLE_GENERAL],
@@ -127,6 +127,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Comma-separated provider allow-list (default: all keyed providers).")
     s.add_argument("--free-only", action="store_true",
                    help="Use ONLY zero-price / free-API-tier models — never spend paid credits.")
+    s.add_argument("--dream-team", action="store_true",
+                   help="Focus on the best GPT / Claude / Gemini / Kimi models and let them "
+                        "collaborate; free routes first, paid only as fallback "
+                        "(sticky default: set OFO_DREAM_TEAM=1).")
 
     o = p.add_argument_group("output")
     o.add_argument("-o", "--output", default=None, help="Write the final result to a file.")
@@ -197,6 +201,8 @@ def _settings_from_args(args) -> Settings:
         s.enable_stats = False
     if args.free_only:
         s.free_only = True
+    if args.dream_team or os.environ.get("OFO_DREAM_TEAM", "").strip().lower() in ("1", "true", "yes", "on"):
+        s.dream_team = True
     # output
     if args.max_tokens is not None:
         s.max_tokens = max(256, args.max_tokens)
@@ -285,7 +291,8 @@ def _run_pipeline(args, settings, client, registry, ui) -> int:
         return 130
     ui.deliverable(result["deliverable"])
     ui.summary(result["score"], result["requests"], result["elapsed"],
-               result["models_used"], result["status"])
+               result["models_used"], result["status"],
+               tokens=result.get("tokens_out", 0), saved_usd=result.get("saved_usd", 0.0))
     if result["missing"] and result["score"] < settings.acceptance_threshold:
         ui.warn("Not fully verified. Outstanding: " + result["missing"][:300])
     _maybe_write(ui, settings, result["deliverable"])

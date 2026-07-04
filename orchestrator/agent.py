@@ -43,9 +43,24 @@ Rules:
 - Make minimal, correct changes; verify (e.g. run tests) when possible.
 - If the user asks for all available models, model collaboration, consensus, or
   multi-model advice, call consult_models before making irreversible choices.
+- For complex research, current web facts, broad searches, or multi-source
+  investigations, consult_models early for search strategy when available, then
+  use web_search/web_extract/web_crawl to gather evidence from real webpages.
 - For audio mastering or release-prep requests, use master_audio on an existing
   audio file; if consult_models is available, consult the models first for
   release/mastering strategy, then create the audio file.
+- When browser_* or web_* tools are listed, the user's live browser is attached:
+  use browser_find_tab/browser_tabs to locate tabs, browser_read/web_extract to
+  SEE pages, web_search to find sources, web_crawl to gather related pages, and
+  browser_open/browser_fill/browser_click/browser_wait to OPERATE sites (fill
+  forms, submit, read results).
+  For many repetitive queries, do ONE query per step (open the next URL, read its
+  result) and APPEND each result to an output file with write_file/edit_file (e.g.
+  a CSV) instead of rebuilding a growing script each step; pace requests politely.
+  Do not bypass logins, paywalls, CAPTCHAs, consent gates, or site restrictions;
+  ask the user when human approval or manual browser action is needed.
+- Never use run_bash to inspect browser tabs, prior observations, or live page
+  content. Use browser_find_tab, browser_tabs, browser_read, or web_extract.
 - Paths are relative to the working directory.
 - Call finish ONLY when the goal is genuinely and verifiably complete."""
 
@@ -86,6 +101,15 @@ class Agent:
             return tool + ":" + key
         if tool == "consult_models":
             return "consult_models:" + str(args.get("prompt", ""))[:80]
+        if tool.startswith("browser_"):
+            key = str(args.get("query") or args.get("q") or args.get("url")
+                      or args.get("selector") or args.get("code")
+                      or args.get("what") or args.get("tabId") or "")
+            return tool + ":" + key[:100]
+        if tool.startswith("web_"):
+            key = str(args.get("query") or args.get("q") or args.get("url")
+                      or args.get("start_url") or args.get("urls") or "")
+            return tool + ":" + key[:100]
         return tool
 
     def _reanchor(self) -> str:
@@ -115,11 +139,15 @@ class Agent:
         tail = (" Last intent: " + last) if last else ""
         return "Stopped after %d steps (%s). Work done: %s.%s" % (step, reason, did, tail)
 
-    def _show_usage(self, req0: int, hit0: int, mdl0: int, t0: float) -> None:
+    def _show_usage(self, req0: int, hit0: int, mdl0: int, t0: float,
+                    tok0: int = 0, sav0: float = 0.0) -> None:
         reqs = self.router.client.request_count - req0
         hits = self.router.cache_hits - hit0
         models = self.router.models_used[mdl0:]
-        self.ui.agent_usage(reqs, hits, models, time.monotonic() - t0)
+        tokens = self.router.tokens_out - tok0
+        saved = self.router.saved_usd - sav0
+        self.ui.agent_usage(reqs, hits, models, time.monotonic() - t0,
+                            tokens=tokens, saved_usd=saved)
 
     # -- main loop --------------------------------------------------------- #
     def handle(self, user_input: str) -> str:
@@ -128,6 +156,8 @@ class Agent:
         req0 = self.router.client.request_count
         hit0 = self.router.cache_hits
         mdl0 = len(self.router.models_used)
+        tok0 = self.router.tokens_out
+        sav0 = self.router.saved_usd
         t0 = time.monotonic()
 
         log = {"read": set(), "wrote": [], "edited": [], "audio": [],
@@ -194,7 +224,11 @@ class Agent:
 
                 sig = self._sig(tool, args)
                 sig_counts[sig] = sig_counts.get(sig, 0) + 1
-                if sig_counts[sig] >= 5:
+                # Browser/page actions legitimately repeat with identical args
+                # across different page states, so they are exempt from the
+                # repeat-loop guard.
+                if sig_counts[sig] >= 5 and not (
+                        tool.startswith("browser_") or tool.startswith("web_")):
                     self.ui.warn("Repeating-action loop detected; stopping.")
                     result = self._graceful_end(log, step, "stuck repeating one action")
                     break
@@ -258,12 +292,16 @@ class Agent:
                     steps_since_change = 0
                     nudged_progress = False
                     log["bash"].append(str(args.get("command", ""))[:60])
+                elif ok and (tool.startswith("browser_") or tool.startswith("web_")):
+                    steps_since_change = 0   # operating the browser is real progress
+                    nudged_progress = False
                 else:
                     steps_since_change += 1
 
                 # ---- nudges ---------------------------------------------- #
                 nudge = ""
-                if sig_counts[sig] >= 3:
+                if sig_counts[sig] >= 3 and not (
+                        tool.startswith("browser_") or tool.startswith("web_")):
                     nudge += ("\n[note] You repeated this action %d times with no new "
                               "result - do something DIFFERENT or finish."
                               % sig_counts[sig])
@@ -281,7 +319,7 @@ class Agent:
                 self.ui.warn("Reached step limit (%d)." % self.s.max_steps)
                 result = self._graceful_end(log, self.s.max_steps, "reached step limit")
         finally:
-            self._show_usage(req0, hit0, mdl0, t0)
+            self._show_usage(req0, hit0, mdl0, t0, tok0, sav0)
         return result
 
     # -- cross-model verification ----------------------------------------- #

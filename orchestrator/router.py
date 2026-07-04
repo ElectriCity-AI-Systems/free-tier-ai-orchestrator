@@ -12,14 +12,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from collections import OrderedDict
 from typing import List, Optional, Tuple
 
 from .client import (AuthError, BudgetExceeded, ModelUnavailable,
                      OpenRouterError, RateLimited, TransientError)
-from .config import Settings
-from .registry import ModelRegistry
+from .config import FRONTIER_REF_INPUT_USD, FRONTIER_REF_OUTPUT_USD, Settings
+from .registry import ModelRegistry, _is_paid_route
 
 # Distinct models to try for one logical call before giving up. Higher than it
 # looks necessary on purpose: with several providers, a couple may be broken
@@ -33,6 +34,22 @@ def _cache_key(messages: List[dict], temperature: float, max_tokens: int) -> str
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _estimate_tokens(messages: List[dict], text: str) -> Tuple[int, int]:
+    """Rough chars/4 token estimate, used only when a provider omits usage."""
+    prompt_chars = sum(len(str(m.get("content", ""))) for m in (messages or []))
+    return max(1, prompt_chars // 4), max(1, len(text or "") // 4)
+
+
+def _savings_usd(prompt_tokens: int, completion_tokens: int) -> float:
+    """Estimated cost the same tokens WOULD have cost on a frontier API.
+
+    Best-effort only (see config.FRONTIER_REF_*); every figure derived from it
+    is surfaced as "estimated".
+    """
+    return (int(prompt_tokens or 0) / 1_000_000.0 * FRONTIER_REF_INPUT_USD
+            + int(completion_tokens or 0) / 1_000_000.0 * FRONTIER_REF_OUTPUT_USD)
+
+
 class ModelRouter:
     def __init__(self, settings: Settings, client, registry: ModelRegistry):
         self.s = settings
@@ -41,6 +58,51 @@ class ModelRouter:
         self.models_used: List[str] = []
         self.cache_hits = 0
         self._cache: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+        # --- lightweight in-memory call telemetry (tokens / cost / savings) ---
+        self._tel_lock = threading.Lock()
+        self.calls = 0
+        self.free_calls = 0
+        self.paid_calls = 0
+        self.tokens_in = 0
+        self.tokens_out = 0
+        self.saved_usd = 0.0        # estimated, vs a frontier baseline (free calls only)
+
+    # -- telemetry --------------------------------------------------------- #
+    @staticmethod
+    def _tokens_from(usage: dict, messages: List[dict], text: str) -> Tuple[int, int]:
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+        if prompt is None or completion is None:
+            est_p, est_c = _estimate_tokens(messages, text)
+            prompt = est_p if prompt is None else prompt
+            completion = est_c if completion is None else completion
+        return int(prompt), int(completion)
+
+    def _account(self, prompt_tokens: int, completion_tokens: int, paid: bool) -> None:
+        with self._tel_lock:
+            self.calls += 1
+            self.tokens_in += int(prompt_tokens or 0)
+            self.tokens_out += int(completion_tokens or 0)
+            if paid:
+                self.paid_calls += 1  # never counted as "saved"; no invented cost
+            else:
+                self.free_calls += 1
+                self.saved_usd += _savings_usd(prompt_tokens, completion_tokens)
+
+    def telemetry(self) -> dict:
+        """Aggregated, best-effort session telemetry for the UIs / /api/stats."""
+        with self._tel_lock:
+            return {
+                "requests": self.client.request_count,
+                "calls": self.calls,
+                "free_calls": self.free_calls,
+                "paid_calls": self.paid_calls,
+                "cache_hits": self.cache_hits,
+                "tokens_in": self.tokens_in,
+                "tokens_out": self.tokens_out,
+                "saved_usd": round(self.saved_usd, 4),
+                "models_used": sorted({m.replace("cache:", "") for m in self.models_used}),
+            }
 
     # -- cache helpers ----------------------------------------------------- #
     def _cacheable(self, temperature: Optional[float]) -> bool:
@@ -92,8 +154,13 @@ class ModelRouter:
             tried.add(model.id)
             started = time.monotonic()
             try:
-                text = self.client.chat(model.id, messages, temperature, max_tokens)
-                self.registry.reward(model.id, latency=time.monotonic() - started)
+                usage: dict = {}
+                text = self.client.chat(model.id, messages, temperature, max_tokens,
+                                        usage=usage)
+                latency = time.monotonic() - started
+                p_tok, c_tok = self._tokens_from(usage, messages, text)
+                self.registry.reward(model.id, latency=latency, tokens=c_tok)
+                self._account(p_tok, c_tok, _is_paid_route(model))
                 self.models_used.append(model.id)
                 if key is not None:
                     self._cache_put(key, (text, model.id))
@@ -130,8 +197,12 @@ class ModelRouter:
         ensembles deliberately want diverse, independent answers."""
         started = time.monotonic()
         try:
-            text = self.client.chat(model_id, messages)
-            self.registry.reward(model_id, latency=time.monotonic() - started)
+            usage: dict = {}
+            text = self.client.chat(model_id, messages, usage=usage)
+            latency = time.monotonic() - started
+            p_tok, c_tok = self._tokens_from(usage, messages, text)
+            self.registry.reward(model_id, latency=latency, tokens=c_tok)
+            self._account(p_tok, c_tok, paid=False)  # ensembles draw the free pool
             self.models_used.append(model_id)
             return text
         except RateLimited as exc:

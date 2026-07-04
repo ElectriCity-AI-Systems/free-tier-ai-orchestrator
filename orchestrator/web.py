@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from .agent import Agent
+from .config import FRONTIER_REF_NAME
 from .router import ModelRouter
 from .tools import ToolBox
 
@@ -83,9 +84,13 @@ class WebUI:
     def agent_finish(self, summary) -> None:
         self._emit(type="finish", summary=str(summary))
 
-    def agent_usage(self, requests, cache_hits, models, elapsed) -> None:
+    def agent_usage(self, requests, cache_hits, models, elapsed,
+                    tokens=0, saved_usd=0.0) -> None:
         self._emit(type="usage", requests=requests, cache_hits=cache_hits,
-                   models=list(models), elapsed=round(float(elapsed), 1))
+                   models=list(models), elapsed=round(float(elapsed), 1),
+                   tokens=int(tokens or 0),
+                   tok_s=round((tokens / elapsed) if (tokens and elapsed > 0) else 0.0, 1),
+                   saved_usd=round(float(saved_usd or 0.0), 4))
 
     # -- methods the ToolBox calls ---------------------------------------- #
     def tool_preview(self, title, body) -> None:
@@ -138,6 +143,55 @@ class WebUI:
 
 
 # --------------------------------------------------------------------------- #
+# BrowserBridge: backend -> extension command channel (mirrors the approval
+# flow). A browser tool publishes a "browser_action" event and blocks until the
+# sidebar executes it in the page and POSTs the result back. A one-shot "claim"
+# keeps a single panel executing even if several are open.
+# --------------------------------------------------------------------------- #
+class BrowserBridge:
+    def __init__(self, bus: EventBus):
+        self.bus = bus
+        self._pending = {}     # id -> (threading.Event, holder dict)
+        self._claimed = set()
+        self._lock = threading.Lock()
+        self._next_id = 0
+
+    def request(self, command: dict, timeout: float = 30.0) -> dict:
+        with self._lock:
+            self._next_id += 1
+            cid = self._next_id
+            ev = threading.Event()
+            holder = {"result": None}
+            self._pending[cid] = (ev, holder)
+        self.bus.publish({"type": "browser_action", "id": cid, "command": command})
+        answered = ev.wait(timeout=timeout)
+        with self._lock:
+            self._pending.pop(cid, None)
+            self._claimed.discard(cid)
+        if not answered:
+            return {"ok": False,
+                    "output": "browser timed out — open the extension sidebar and focus a page tab"}
+        return holder["result"] or {"ok": False, "output": "no result returned by the browser"}
+
+    def claim(self, cid) -> bool:
+        with self._lock:
+            if cid is None or cid not in self._pending or cid in self._claimed:
+                return False
+            self._claimed.add(cid)
+            return True
+
+    def resolve(self, cid, result) -> bool:
+        with self._lock:
+            item = self._pending.get(cid)
+            if not item:
+                return False
+            ev, holder = item
+            holder["result"] = result
+        ev.set()
+        return True
+
+
+# --------------------------------------------------------------------------- #
 # Application state shared with the HTTP handlers.
 # --------------------------------------------------------------------------- #
 class App:
@@ -147,6 +201,7 @@ class App:
         self.root = root
         self.bus = EventBus()
         self.ui = WebUI(self.bus)
+        self.browser = BrowserBridge(self.bus)
         self.router = None
         self.toolbox = None
         self.agent = None
@@ -166,6 +221,7 @@ class App:
                 leaderboard.append({
                     "id": mid, "ok": rec.get("ok", 0), "fail": rec.get("fail", 0),
                     "latency": round(rec.get("ema_latency", 0) or 0, 1),
+                    "tok_s": round(rec.get("ema_tok_s", 0) or 0, 1),
                 })
         routing = {}
         for role in ("reasoning", "coder", "general"):
@@ -173,6 +229,7 @@ class App:
                 routing[role] = [m.id for m in self.registry.select(role, n=5)]
             except Exception:
                 routing[role] = []
+        tel = self.router.telemetry() if self.router is not None else {}
         return {
             "count": len(models),
             "providers": providers,
@@ -181,7 +238,32 @@ class App:
             "cwd": self.root,
             "auto": bool(getattr(self.toolbox, "auto_approve", False)),
             "busy": self.busy,
+            "savings": {
+                "saved_usd": tel.get("saved_usd", 0.0),
+                "tokens_out": tel.get("tokens_out", 0),
+                "free_calls": tel.get("free_calls", 0),
+                "paid_calls": tel.get("paid_calls", 0),
+                "estimated": True,
+                "ref": FRONTIER_REF_NAME,
+            },
         }
+
+    def stats_payload(self) -> dict:
+        """Best-effort telemetry for GET /api/stats (tokens, savings, tok/s)."""
+        tel = self.router.telemetry() if self.router is not None else {}
+        board = []
+        if self.leaderboard is not None:
+            for mid, rec in self.leaderboard.top(20):
+                board.append({
+                    "id": mid, "ok": rec.get("ok", 0), "fail": rec.get("fail", 0),
+                    "latency": round(rec.get("ema_latency", 0) or 0, 1),
+                    "tok_s": round(rec.get("ema_tok_s", 0) or 0, 1),
+                    "tokens": rec.get("tokens", 0),
+                })
+        tel["estimated"] = True
+        tel["frontier_ref"] = FRONTIER_REF_NAME
+        tel["leaderboard"] = board
+        return tel
 
     # -- run -------------------------------------------------------------- #
     def start_run(self, goal: str) -> bool:
@@ -219,7 +301,8 @@ def build_app(settings, client, registry, root: str) -> App:
                           allow_outside=settings.allow_outside,
                           allow_bash=settings.allow_bash,
                           auto_approve=settings.auto_approve,
-                          model_consultant=consultant)
+                          model_consultant=consultant,
+                          browser_bridge=app.browser.request)
     app.agent = Agent(settings, app.router, app.ui, app.toolbox, root=root)
     return app
 
@@ -242,6 +325,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -266,6 +350,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/models":
             self._json(self.app.models_payload())
+        elif path == "/api/stats":
+            self._json(self.app.stats_payload())
         elif path == "/api/events":
             self._sse()
         else:
@@ -276,6 +362,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         q = self.app.bus.subscribe()
         try:
@@ -308,8 +395,22 @@ class _Handler(BaseHTTPRequestHandler):
             if self.app.toolbox is not None:
                 self.app.toolbox.auto_approve = bool(data.get("on"))
             self._json({"ok": True, "auto": bool(data.get("on"))})
+        elif path == "/api/browser_claim":
+            self._json({"ok": self.app.browser.claim(data.get("id"))})
+        elif path == "/api/browser_result":
+            self._json({"ok": self.app.browser.resolve(data.get("id"), data.get("result"))})
         else:
             self._send(404, b"not found", "text/plain")
+
+    # -- CORS preflight --------------------------------------------------- #
+    def do_OPTIONS(self):
+        # Lets the Firefox extension (a different origin) POST JSON to the API.
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 def serve(app: App, host: str = "127.0.0.1", port: int = 8765,
@@ -428,6 +529,7 @@ aside{
 .tb-think{background:rgba(65,214,160,.16);color:#84e9c5}
 .tb-audio{background:rgba(240,143,192,.18);color:#ffb4dd}
 .tb-finish{background:rgba(65,214,160,.2);color:#84e9c5}
+.tb-web{background:rgba(110,168,254,.18);color:#9cc2ff}
 .targ{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;color:var(--mut);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .preview{margin:10px 0 2px}
@@ -536,8 +638,8 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(110,168,254,.14
 <script>
 const $=s=>document.querySelector(s), el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e;};
 const TL=$('#timeline'), GOAL=$('#goal'), SEND=$('#send');
-const ICON={read_file:'📄',list_dir:'📁',write_file:'✏️',edit_file:'✏️',run_bash:'⚡',consult_models:'🧠',master_audio:'🎚️',finish:'✅'};
-const CLS={read_file:'tb-read',list_dir:'tb-read',write_file:'tb-write',edit_file:'tb-write',run_bash:'tb-bash',consult_models:'tb-think',master_audio:'tb-audio',finish:'tb-finish'};
+const ICON={read_file:'📄',list_dir:'📁',write_file:'✏️',edit_file:'✏️',run_bash:'⚡',consult_models:'🧠',master_audio:'🎚️',finish:'✅',browser_tabs:'🗂️',browser_find_tab:'🔎',browser_read:'👁️',browser_open:'🌐',browser_fill:'⌨️',browser_click:'🖱️',browser_wait:'⏳',browser_eval:'🧩',web_search:'🔎',web_extract:'📰',web_crawl:'🕸️'};
+const CLS={read_file:'tb-read',list_dir:'tb-read',write_file:'tb-write',edit_file:'tb-write',run_bash:'tb-bash',consult_models:'tb-think',master_audio:'tb-audio',finish:'tb-finish',browser_tabs:'tb-web',browser_find_tab:'tb-web',browser_read:'tb-web',browser_open:'tb-web',browser_fill:'tb-web',browser_click:'tb-web',browser_wait:'tb-web',browser_eval:'tb-web',web_search:'tb-web',web_extract:'tb-web',web_crawl:'tb-web'};
 let running=false, started=0, autoApprove=false;
 const esc=s=>(s==null?'':String(s)).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function argText(tool,a){if(!a)return'';return a.command||a.prompt||a.path||a.summary||(()=>{try{return JSON.stringify(a).slice(0,180)}catch(e){return''}})();}

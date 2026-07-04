@@ -165,13 +165,20 @@ class UI:
             self._print(text)
 
     def summary(self, score: int, requests: int, elapsed: float,
-                models_used: List[str], status: str) -> None:
+                models_used: List[str], status: str,
+                tokens: int = 0, saved_usd: float = 0.0) -> None:
         self.rule("Summary")
         col = "green" if score >= 80 else ("yellow" if score >= 50 else "red")
         self._print("  Outcome      : " + self._c(status, col))
         self._print("  Confidence   : " + self._c("%d/100 (critic-assessed)" % score, col))
         self._print("  API requests : %d" % requests)
         self._print("  Wall time    : %.1fs" % elapsed)
+        if tokens:
+            self._print("  Output tokens: %s (~%.0f tok/s)" % (
+                "{:,}".format(int(tokens)), tokens / elapsed if elapsed > 0 else 0.0))
+        if saved_usd:
+            self._print("  Est. savings : " + self._c(
+                "~$%.2f vs frontier (estimated)" % saved_usd, "green"))
         if models_used:
             self._print("  Models used  : " + ", ".join(sorted(set(models_used))[:8]))
 
@@ -254,12 +261,19 @@ class UI:
             self._print(summary)
 
     def agent_usage(self, requests: int, cache_hits: int,
-                    models: List[str], elapsed: float) -> None:
+                    models: List[str], elapsed: float,
+                    tokens: int = 0, saved_usd: float = 0.0) -> None:
         uniq = sorted({m.replace("cache:", "") for m in models})
         extra = ((" · %d cache hit%s" % (cache_hits, "" if cache_hits == 1 else "s"))
                  if cache_hits else "")
-        self._print(self._c("  ◷ %d request%s%s · %.1fs · %s" % (
-            requests, "" if requests == 1 else "s", extra, elapsed,
+        tel = ""
+        if tokens:
+            tok_s = tokens / elapsed if elapsed > 0 else 0.0
+            tel += " · %s tok (~%.0f tok/s)" % ("{:,}".format(int(tokens)), tok_s)
+        if saved_usd:
+            tel += " · ~$%.2f saved vs frontier (est.)" % saved_usd
+        self._print(self._c("  ◷ %d request%s%s · %.1fs%s · %s" % (
+            requests, "" if requests == 1 else "s", extra, elapsed, tel,
             ", ".join(uniq[:4]) or "-"), "dim"))
 
     def godmode_result(self, result) -> None:
@@ -311,13 +325,15 @@ class UI:
             table.add_column("ok", justify="right", style="green")
             table.add_column("fail", justify="right", style="red")
             table.add_column("avg s", justify="right")
+            table.add_column("tok/s", justify="right")
             for mid, rec in rows:
                 table.add_row(mid, str(rec.get("ok", 0)), str(rec.get("fail", 0)),
-                              "%.1f" % (rec.get("ema_latency", 0) or 0))
+                              "%.1f" % (rec.get("ema_latency", 0) or 0),
+                              "%.0f" % (rec.get("ema_tok_s", 0) or 0))
             with self._lock:
                 self._console.print(table)
         else:
             for mid, rec in rows:
-                self._print("  %-46s ok=%-3d fail=%-3d %.1fs" % (
+                self._print("  %-46s ok=%-3d fail=%-3d %.1fs %4.0f tok/s" % (
                     mid, rec.get("ok", 0), rec.get("fail", 0),
-                    rec.get("ema_latency", 0) or 0))
+                    rec.get("ema_latency", 0) or 0, rec.get("ema_tok_s", 0) or 0))

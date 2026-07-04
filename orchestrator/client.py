@@ -176,6 +176,29 @@ def _to_int(value, default: int = 0) -> int:
         return default
 
 
+def _record_usage(sink: Optional[dict], usage_obj: Optional[dict],
+                  prompt_key: str, completion_key: str,
+                  total_key: Optional[str] = None) -> None:
+    """Best-effort: copy a provider's token counts into a caller-supplied sink.
+
+    The sink is a fresh per-call dict passed down by the router, so this stays
+    thread-safe. When a provider omits usage the sink is simply left empty and
+    the caller falls back to a chars/4 estimate.
+    """
+    if sink is None or not isinstance(usage_obj, dict):
+        return
+    prompt = usage_obj.get(prompt_key)
+    completion = usage_obj.get(completion_key)
+    if prompt is not None:
+        sink["prompt_tokens"] = _to_int(prompt, 0)
+    if completion is not None:
+        sink["completion_tokens"] = _to_int(completion, 0)
+    if total_key is not None and usage_obj.get(total_key) is not None:
+        sink["total_tokens"] = _to_int(usage_obj.get(total_key), 0)
+    elif "prompt_tokens" in sink or "completion_tokens" in sink:
+        sink["total_tokens"] = sink.get("prompt_tokens", 0) + sink.get("completion_tokens", 0)
+
+
 def _backoff(attempt: int) -> float:
     """Exponential backoff with full jitter, capped."""
     return min(30.0, (2 ** attempt) * 0.5) * (0.5 + random.random())
@@ -401,7 +424,8 @@ class ProviderAdapter:
         raise NotImplementedError
 
     def chat_once(self, upstream_model: str, messages: List[dict],
-                  temperature: float, max_tokens: int) -> str:
+                  temperature: float, max_tokens: int,
+                  usage: Optional[dict] = None) -> str:
         raise NotImplementedError
 
 
@@ -467,7 +491,8 @@ class OpenAICompatibleProvider(ProviderAdapter):
         return models[:self.owner.s.provider_model_limit]
 
     def chat_once(self, upstream_model: str, messages: List[dict],
-                  temperature: float, max_tokens: int) -> str:
+                  temperature: float, max_tokens: int,
+                  usage: Optional[dict] = None) -> str:
         body = {
             "model": upstream_model,
             "messages": messages,
@@ -484,7 +509,7 @@ class OpenAICompatibleProvider(ProviderAdapter):
             try:
                 data = self._json_request(url, method="POST", body=body,
                                           headers=self._headers())
-                return self._parse_completion(cid, data)
+                return self._parse_completion(cid, data, usage)
             except ModelUnavailable as exc:
                 low = str(exc).lower()
                 if attempt == 2:
@@ -504,7 +529,7 @@ class OpenAICompatibleProvider(ProviderAdapter):
         raise ModelUnavailable("parameter negotiation failed for %s" % cid)
 
     @staticmethod
-    def _parse_completion(model: str, data: dict) -> str:
+    def _parse_completion(model: str, data: dict, usage: Optional[dict] = None) -> str:
         if isinstance(data, dict) and data.get("error"):
             err = data["error"]
             code = err.get("code")
@@ -526,6 +551,8 @@ class OpenAICompatibleProvider(ProviderAdapter):
             content = (message.get("reasoning") or "").strip()
         if not content:
             raise TransientError("Blank content from %s" % model)
+        _record_usage(usage, (data or {}).get("usage") or {},
+                      "prompt_tokens", "completion_tokens", "total_tokens")
         return content
 
 
@@ -614,7 +641,8 @@ class AnthropicProvider(ProviderAdapter):
         return "\n\n".join(system_parts), out
 
     def chat_once(self, upstream_model: str, messages: List[dict],
-                  temperature: float, max_tokens: int) -> str:
+                  temperature: float, max_tokens: int,
+                  usage: Optional[dict] = None) -> str:
         system_text, anth_messages = self._normal_messages(messages)
         body = {
             "model": upstream_model,
@@ -648,6 +676,7 @@ class AnthropicProvider(ProviderAdapter):
                        if isinstance(p, dict) and p.get("type") == "text").strip()
         if not text:
             raise TransientError("Blank content from anthropic:%s" % upstream_model)
+        _record_usage(usage, data.get("usage") or {}, "input_tokens", "output_tokens")
         return text
 
 
@@ -697,7 +726,8 @@ class GeminiProvider(ProviderAdapter):
         return models[:self.owner.s.provider_model_limit]
 
     def chat_once(self, upstream_model: str, messages: List[dict],
-                  temperature: float, max_tokens: int) -> str:
+                  temperature: float, max_tokens: int,
+                  usage: Optional[dict] = None) -> str:
         system_parts: List[dict] = []
         contents: List[dict] = []
         for msg in messages:
@@ -745,6 +775,8 @@ class GeminiProvider(ProviderAdapter):
         text = "".join((p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
         if not text:
             raise TransientError("Blank content from %s" % upstream_model)
+        _record_usage(usage, data.get("usageMetadata") or {},
+                      "promptTokenCount", "candidatesTokenCount", "totalTokenCount")
         return text
 
 
@@ -767,7 +799,8 @@ class ReplicateProvider(ProviderAdapter):
         return h
 
     def chat_once(self, upstream_model: str, messages: List[dict],
-                  temperature: float, max_tokens: int) -> str:
+                  temperature: float, max_tokens: int,
+                  usage: Optional[dict] = None) -> str:
         prompt = _messages_to_prompt(messages)
         variants = [
             {"prompt": prompt, "temperature": temperature, "max_tokens": max_tokens},
@@ -903,8 +936,14 @@ class OpenRouterClient:
     # -- chat completion --------------------------------------------------- #
     def chat(self, model: str, messages: List[dict],
              temperature: Optional[float] = None,
-             max_tokens: Optional[int] = None) -> str:
-        """Call one model once (with internal retries for transient errors)."""
+             max_tokens: Optional[int] = None,
+             usage: Optional[dict] = None) -> str:
+        """Call one model once (with internal retries for transient errors).
+
+        When `usage` is a dict it is filled in place with best-effort token
+        counts (prompt_tokens / completion_tokens / total_tokens) parsed from
+        the provider response, for the telemetry / savings estimate.
+        """
         self._bump_budget()
         provider, upstream_model = split_model_id(model)
         adapter = self.adapters.get(provider)
@@ -924,7 +963,8 @@ class OpenRouterClient:
         for attempt in range(self.s.max_retries + 1):
             try:
                 with self.limiter:
-                    return adapter.chat_once(upstream_model, messages, temp, out_tokens)
+                    return adapter.chat_once(upstream_model, messages, temp, out_tokens,
+                                             usage=usage)
             except (AuthError, RateLimited, ModelUnavailable):
                 raise
             except TransientError as exc:

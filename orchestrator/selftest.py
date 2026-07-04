@@ -59,9 +59,11 @@ class FakeClient:
     def list_models(self):
         return list(_FAKE_CATALOGUE)
 
-    def chat(self, model, messages, temperature=None, max_tokens=None):
+    def chat(self, model, messages, temperature=None, max_tokens=None, usage=None):
         with self._lock:
             self.request_count += 1
+        if usage is not None:  # exercise the telemetry/usage plumbing
+            usage.update({"prompt_tokens": 20, "completion_tokens": 40, "total_tokens": 60})
         system = messages[0]["content"]
         if "lead planner" in system:
             return json.dumps({"subtasks": [
@@ -108,7 +110,7 @@ class _RotatingClient(FakeClient):
         super().__init__()
         self._first = None
 
-    def chat(self, model, messages, temperature=None, max_tokens=None):
+    def chat(self, model, messages, temperature=None, max_tokens=None, usage=None):
         if self._first is None:
             self._first = model
             raise RateLimited("simulated 429 on %s" % model, retry_after=0.01)
@@ -124,7 +126,7 @@ class _ScriptedClient(FakeClient):
         super().__init__()
         self._responses = list(responses)
 
-    def chat(self, model, messages, temperature=None, max_tokens=None):
+    def chat(self, model, messages, temperature=None, max_tokens=None, usage=None):
         with self._lock:
             self.request_count += 1
         if self._responses:
@@ -150,7 +152,7 @@ class _FailProviderClient(FakeClient):
              "free_tier": True, "free_kind": "zero"},
         ]
 
-    def chat(self, model, messages, temperature=None, max_tokens=None):
+    def chat(self, model, messages, temperature=None, max_tokens=None, usage=None):
         with self._lock:
             self.request_count += 1
         if model.startswith("fireworks:"):
@@ -170,7 +172,7 @@ class _GodModeAllClient(FakeClient):
              "context_length": 8000, "pricing": {"prompt": "0", "completion": "0"}},
         ]
 
-    def chat(self, model, messages, temperature=None, max_tokens=None):
+    def chat(self, model, messages, temperature=None, max_tokens=None, usage=None):
         with self._lock:
             self.request_count += 1
         return "ok from " + model
@@ -194,7 +196,7 @@ class _AuthFailThenOkClient(FakeClient):
              "free_tier": True, "free_kind": "zero"},
         ]
 
-    def chat(self, model, messages, temperature=None, max_tokens=None):
+    def chat(self, model, messages, temperature=None, max_tokens=None, usage=None):
         with self._lock:
             self.request_count += 1
         if model.startswith("huggingface:"):
@@ -985,6 +987,34 @@ def _check_model_alias_recognition():
     assert ROLE_GENERAL in _tags_for(unknown)
 
 
+def _check_call_telemetry():
+    """Router accrues tokens + estimated frontier savings; tok/s throughput math."""
+    import os
+    import tempfile
+    from .router import ModelRouter, _savings_usd, _estimate_tokens
+    from .stats import Leaderboard
+
+    # Throughput EMA: 100 output tokens in 2.0s == 50 tok/s.
+    lb = Leaderboard(os.path.join(tempfile.mkdtemp(), "lb.json"))
+    lb.record("m1", ok=True, latency=2.0, tokens=100)
+    assert abs(lb.throughput("m1") - 50.0) < 0.05, lb.throughput("m1")
+
+    # Router accounting for a free provider that reports usage.
+    reg = ModelRegistry(Settings(api_key="x"))
+    reg.load(FakeClient())
+    router = ModelRouter(Settings(api_key="x"), FakeClient(), reg)
+    router.call("general", [{"role": "system", "content": "x"},
+                            {"role": "user", "content": "hello"}])
+    tel = router.telemetry()
+    assert tel["calls"] == 1 and tel["tokens_out"] == 40, tel
+    assert tel["free_calls"] == 1 and tel["paid_calls"] == 0, tel
+    assert abs(tel["saved_usd"] - _savings_usd(20, 40)) < 1e-9, tel
+
+    # chars/4 estimation fallback when a provider omits usage.
+    p_est, c_est = _estimate_tokens([{"role": "user", "content": "abcd" * 10}], "x" * 40)
+    assert p_est == 10 and c_est == 10, (p_est, c_est)
+
+
 def run_self_tests(ui) -> int:
     checks = [
         ("json extraction", _check_json_extraction),
@@ -1020,6 +1050,7 @@ def run_self_tests(ui) -> int:
         ("file undo", _check_undo),
         ("anti-stall loop guard", _check_anti_stall),
         ("model leaderboard persistence", _check_leaderboard),
+        ("call telemetry (tokens/tok-s/savings)", _check_call_telemetry),
         ("agent loop (fake client)", _check_agent_loop),
         ("full pipeline (fake client)", _check_full_pipeline),
     ]

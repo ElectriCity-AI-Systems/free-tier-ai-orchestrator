@@ -35,15 +35,30 @@ class Leaderboard:
         except (OSError, ValueError):
             self._data = {}
 
-    def record(self, model_id: str, ok: bool, latency: float = None) -> None:
+    def record(self, model_id: str, ok: bool, latency: float = None,
+               tokens: int = None) -> None:
         with self._lock:
             rec = self._data.setdefault(model_id, {"ok": 0, "fail": 0, "ema_latency": 0.0})
             rec["ok" if ok else "fail"] = rec.get("ok" if ok else "fail", 0) + 1
             if ok and latency is not None:
                 prev = rec.get("ema_latency") or latency
                 rec["ema_latency"] = round(0.7 * prev + 0.3 * latency, 3)
+            # Output throughput (tokens/sec) EMA + lifetime token count. Best
+            # effort: only updated when the provider reported (or we estimated)
+            # completion tokens for a timed call.
+            if ok and latency and tokens:
+                tok_s = float(tokens) / latency if latency > 0 else 0.0
+                if tok_s > 0:
+                    prev_ts = rec.get("ema_tok_s") or tok_s
+                    rec["ema_tok_s"] = round(0.6 * prev_ts + 0.4 * tok_s, 1)
+                rec["tokens"] = rec.get("tokens", 0) + int(tokens)
             rec["last_seen"] = int(time.time())
             self._dirty = True
+
+    def throughput(self, model_id: str) -> float:
+        """Learned output throughput (tokens/sec) for a model, 0 if unknown."""
+        rec = self._data.get(model_id)
+        return float(rec.get("ema_tok_s", 0.0)) if rec else 0.0
 
     def bias(self, model_id: str) -> float:
         """Small score nudge in roughly [-4, +6] from win-rate and speed."""

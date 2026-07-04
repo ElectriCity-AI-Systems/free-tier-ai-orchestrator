@@ -266,4 +266,6 @@ class Orchestrator:
             "requests": self.client.request_count,
             "elapsed": elapsed,
             "models_used": list(self.models_used),
+            "tokens_out": self.router.tokens_out,
+            "saved_usd": self.router.saved_usd,
         }

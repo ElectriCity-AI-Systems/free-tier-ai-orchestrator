@@ -292,6 +292,10 @@ class ModelRegistry:
             sc -= min(h.failures, 6) * 1.5
         if self.leaderboard is not None:
             sc += self.leaderboard.bias(m.id)  # learned cross-session prior
+            if self.s.prefer_fast:
+                ts = self.leaderboard.throughput(m.id)
+                if ts:
+                    sc += min(ts / 50.0, 6.0)  # --fast: reward high tok/s (up to +6)
         return sc
 
     def available(self, model_id: str) -> bool:
@@ -309,13 +313,14 @@ class ModelRegistry:
         if self.leaderboard is not None:
             self.leaderboard.record(model_id, ok=False)
 
-    def reward(self, model_id: str, latency: float = None) -> None:
+    def reward(self, model_id: str, latency: float = None,
+               tokens: int = None) -> None:
         with self._lock:
             h = self._health.setdefault(model_id, _Health())
             h.successes += 1
             h.failures = max(0, h.failures - 1)
         if self.leaderboard is not None:
-            self.leaderboard.record(model_id, ok=True, latency=latency)
+            self.leaderboard.record(model_id, ok=True, latency=latency, tokens=tokens)
 
     # -- selection --------------------------------------------------------- #
     def select(self, role: str, n: int = 1, exclude: Sequence[str] = (),
