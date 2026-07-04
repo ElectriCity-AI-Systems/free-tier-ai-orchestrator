@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "Free-Tier AI Orchestrator",
+  "version": "1.6.0",
+  "default_locale": "en",
+  "description": "__MSG_extensionDescription__",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ofo@local.extension",
+      "strict_min_version": "128.0"
+    }
+  },
+  "icons": {
+    "48": "icons/icon.svg",
+    "96": "icons/icon.svg",
+    "128": "icons/icon.svg"
+  },
+  "action": {
+    "default_title": "AI Orchestrator",
+    "default_popup": "popup/popup.html",
+    "default_icon": "icons/icon.svg"
+  },
+  "sidebar_action": {
+    "default_title": "AI Orchestrator",
+    "default_panel": "panel/panel.html",
+    "default_icon": "icons/icon.svg"
+  },
+  "background": {
+    "scripts": ["lib/api.js", "lib/i18n.js", "background.js"]
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  },
+  "permissions": ["storage", "contextMenus", "activeTab", "scripting", "alarms", "tabs"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "optional_host_permissions": ["*://*/*"],
+  "commands": {
+    "_execute_sidebar_action": {
+      "suggested_key": { "default": "Alt+Shift+O" },
+      "description": "__MSG_sidebarCommand__"
+    }
+  }
+}

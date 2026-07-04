@@ -1,0 +1,8 @@
+{
+  "extensionDescription": {
+    "message": "Free-Tier-KI-Team für Firefox. Companion zum lokalen ofo --web Backend; API-Keys bleiben nur in Python."
+  },
+  "sidebarCommand": {
+    "message": "AI-Orchestrator-Sidebar öffnen"
+  }
+}

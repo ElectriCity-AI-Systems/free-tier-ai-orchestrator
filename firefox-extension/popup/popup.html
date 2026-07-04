@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<link rel="stylesheet" href="popup.css"/>
+</head>
+<body>
+<div class="top">
+  <span class="logo">🤖</span>
+  <div class="ttl">Free-Tier AI <b>Orchestrator</b></div>
+  <button class="ic" id="opts" data-i18n-title="options" title="Options">⚙</button>
+</div>
+<div class="status"><span class="dot" id="sdot"></span><span id="stext" data-i18n="backendCheck">checking backend...</span></div>
+<div class="status" id="teamline"></div>
+<textarea id="goal" data-i18n-placeholder="askGoal" placeholder="What should the AI team do? (Enter = send)"></textarea>
+<button class="send" id="run" data-i18n="run">Run &gt;</button>
+<button class="tabbtn" id="tab">📄 <span data-i18n="tabAnalyze">Analyze current tab</span></button>
+<div class="actions">
+  <button class="act" id="open">⬚ <span data-i18n="sidebar">Sidebar</span></button>
+  <button class="act" id="full">⤢ <span data-i18n="fullView">Full view</span></button>
+</div>
+<script src="../lib/api.js"></script>
+<script src="../lib/i18n.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

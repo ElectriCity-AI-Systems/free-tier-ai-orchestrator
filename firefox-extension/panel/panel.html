@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Free-Tier AI Orchestrator</title>
+<link rel="stylesheet" href="panel.css"/>
+</head>
+<body>
+<header>
+  <span class="logo">🤖</span>
+  <div class="brand">
+    <div class="title">Free-Tier AI <b>Orchestrator</b></div>
+    <div class="sub" id="cwd">…</div>
+  </div>
+  <div class="spacer"></div>
+  <button class="iconbtn statsbtn" id="statsbtn" data-i18n-title="statsTitle" title="Show/hide stats">📊</button>
+  <div class="pill"><span class="dot" id="statedot"></span><span id="statetxt">idle</span></div>
+  <div class="pill" id="modelpill">…</div>
+  <button class="iconbtn" id="expandbtn" data-i18n-title="fullTab" title="Open in full tab">⤢</button>
+  <a class="pill support" href="https://www.paypal.com/donate/?hosted_button_id=N4NJ5QYSY3GLC"
+     target="_blank" rel="noopener" data-i18n-title="support" title="Support project">♥</a>
+</header>
+
+<div class="conn hidden" id="conn"></div>
+<div class="perm hidden" id="perm">
+  <b data-i18n="enableBrowser">Enable browser control.</b>
+  <span data-i18n="enableBrowserBody">Allow website access once so the agent can open, fill and operate your tabs.</span>
+  <br><button class="permbtn" id="permbtn" data-i18n="enable">Enable</button>
+</div>
+
+<main>
+  <aside id="aside">
+    <div class="card">
+      <h3 data-i18n="liveUsage">Live usage</h3>
+      <div class="kv"><span data-i18n="requests">Requests</span><span class="v" id="u-req">0</span></div>
+      <div class="kv"><span data-i18n="cacheHits">Cache hits</span><span class="v" id="u-cache">0</span></div>
+      <div class="kv"><span data-i18n="elapsed">Elapsed</span><span class="v" id="u-time">0.0s</span></div>
+      <div class="kv"><span data-i18n="tokensSec">Tokens/sec</span><span class="v" id="u-toks">usage unavailable</span></div>
+      <div class="kv"><span data-i18n="estSavings">Est. savings</span><span class="v" id="u-save">~$0.00</span></div>
+      <div class="kv"><span data-i18n="advisorEscalations">Advisor escalations</span><span class="v" id="u-adv">0</span></div>
+      <div class="kv"><span data-i18n="modelsUsed">Models used</span><span class="v" id="u-models">—</span></div>
+    </div>
+    <div class="card"><h3 data-i18n="providers">Providers</h3><div id="providers"></div></div>
+    <div class="card"><h3 data-i18n="modelTeam">Top free model team</h3><div id="team"></div></div>
+    <div class="card"><h3 data-i18n="routing">Routing</h3><div id="routing"></div></div>
+    <div class="card"><h3 data-i18n="leaderboard">Model leaderboard</h3><div id="leaderboard"></div></div>
+  </aside>
+  <section class="content">
+    <div id="timeline">
+      <div class="welcome" id="welcome">
+        <h1 data-i18n="welcomeTitle">Tell the AI team what to do</h1>
+        <p data-i18n="welcomeBody">It plans, reads and writes files, runs commands and lets diverse free models collaborate in your backend working folder, with your approval.</p>
+        <div class="chips" id="chips"></div>
+      </div>
+    </div>
+    <div class="composer">
+      <div class="cbar">
+        <textarea id="goal" data-i18n-placeholder="goalPlaceholder" placeholder="e.g. add a --json flag to cli.py and update the tests..." rows="1"></textarea>
+        <button class="send" id="send" data-i18n="run">Run &gt;</button>
+      </div>
+      <div class="toggle">
+        <div class="sw" id="autosw"></div><span id="autotxt" data-i18n="autoApprove">Auto-approve actions</span>
+        <span class="spacer"></span>
+        <button class="tabbtn" id="tabbtn" data-i18n-title="currentTab" title="Current tab">📄 <span data-i18n="currentTab">Current tab</span></button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="overlay" id="overlay">
+  <div class="modal">
+    <h2 data-i18n="approveAction">Approve this action?</h2>
+    <div class="det" id="approve-det"></div>
+    <div class="row">
+      <button class="btn no" id="deny" data-i18n="deny">Deny</button>
+      <button class="btn ok" id="approve" data-i18n="approve">Approve</button>
+    </div>
+  </div>
+</div>
+
+<script src="../lib/api.js"></script>
+<script src="../lib/i18n.js"></script>
+<script src="../lib/render.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>

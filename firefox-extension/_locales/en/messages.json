@@ -1,0 +1,8 @@
+{
+  "extensionDescription": {
+    "message": "Free-tier AI team for Firefox. Companion to the local ofo --web backend; API keys stay only in Python."
+  },
+  "sidebarCommand": {
+    "message": "Open AI Orchestrator sidebar"
+  }
+}

@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>AI Orchestrator - Options</title>
+<style>
+  :root{
+    --bg:#0a0e17; --panel:rgba(255,255,255,.045); --panel-bd:rgba(255,255,255,.09);
+    --txt:#e8edf6; --mut:#8a97ad; --acc:#6ea8fe; --ok:#41d6a0; --err:#ff6b6b;
+    --grad:linear-gradient(135deg,#6ea8fe,#a78bfa 60%,#f08fc0);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;color:var(--txt);font-family:'Inter',system-ui,Segoe UI,Roboto,sans-serif;
+    background:radial-gradient(1000px 600px at 90% -10%,rgba(167,139,250,.16),transparent 60%),var(--bg);
+    display:flex;justify-content:center;padding:48px 20px}
+  .wrap{width:100%;max-width:560px}
+  h1{font-size:20px;margin:0 0 4px} h1 b{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{color:var(--mut);font-size:13px;margin:0 0 26px;line-height:1.6}
+  .card{background:var(--panel);border:1px solid var(--panel-bd);border-radius:16px;padding:22px}
+  label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.1em;color:var(--mut);margin-bottom:9px}
+  input,select{width:100%;background:#070b13;border:1px solid var(--panel-bd);color:var(--txt);
+    border-radius:11px;padding:12px 14px;font:inherit;font-size:14px;outline:none}
+  input:focus,select:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(110,168,254,.14)}
+  .hint{color:var(--mut);font-size:12px;margin-top:8px;line-height:1.6}
+  .hint code{background:#070b13;border:1px solid var(--panel-bd);border-radius:5px;padding:1px 6px;color:#ffd591}
+  .row{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap}
+  button{border:none;border-radius:11px;padding:11px 18px;font-weight:600;cursor:pointer;font-size:13px;transition:.15s}
+  .primary{background:var(--grad);color:#0a0e17} .primary:hover{filter:brightness(1.08)}
+  .ghost{background:rgba(255,255,255,.07);color:var(--txt)} .ghost:hover{background:rgba(255,255,255,.12)}
+  .result{margin-top:16px;font-size:13px;min-height:18px}
+  .result.ok{color:var(--ok)} .result.err{color:var(--err)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🤖 Free-Tier AI <b>Orchestrator</b></h1>
+  <p class="sub" data-i18n="settingsSub">This extension is a companion to the local ofo --web backend.</p>
+  <div class="card">
+    <label for="lang" data-i18n="language">Language</label>
+    <select id="lang">
+      <option value="auto" data-i18n="autoLanguage">Auto</option>
+      <option value="en">English</option>
+      <option value="de">Deutsch</option>
+    </select>
+    <label for="url" data-i18n="backendUrl" style="margin-top:16px">Backend URL</label>
+    <input id="url" type="text" spellcheck="false" placeholder="http://127.0.0.1:8765"/>
+    <div class="hint" data-i18n="defaultHint">Default: http://127.0.0.1:8765. Start the backend in your project with ofo --web or ./run.sh --web.</div>
+    <div class="row">
+      <button class="primary" id="save" data-i18n="save">Save</button>
+      <button class="ghost" id="test" data-i18n="testConnection">Test connection</button>
+      <button class="ghost" id="reset" data-i18n="reset">Reset</button>
+    </div>
+    <div class="result" id="result"></div>
+  </div>
+</div>
+<script src="../lib/api.js"></script>
+<script src="../lib/i18n.js"></script>
+<script src="options.js"></script>
+</body>
+</html>
