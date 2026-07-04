@@ -1561,6 +1561,54 @@ def _check_moonshot_kimi_diagnostics():
     assert MOONSHOT_KIMI_ABSENT_NOTE not in format_free_candidates(reg1, Settings(api_key="x"))
 
 
+def _check_approval_policy():
+    """Risk-based approval: writes/exec gated by class; legacy {on} == all-or-nothing."""
+    import tempfile
+    from .tools import ToolBox
+
+    confirmed = []
+
+    class _UI:
+        def confirm(self, summary, assume_yes=False):
+            confirmed.append(summary)
+            return False              # deny anything that actually reaches a prompt
+
+        def __getattr__(self, _name):
+            def _noop(*_a, **_k):
+                return None
+            return _noop
+
+    root = tempfile.mkdtemp(prefix="ofo_policy_")
+    try:
+        tb = ToolBox(Settings(api_key="x"), _UI(), root=root, allow_bash=True)
+        # default = ask for every side effect; legacy auto_approve reads False
+        assert tb.policy() == {"reads": False, "writes": False, "exec": False}
+        assert tb.auto_approve is False
+        assert tb._approve("w", risk="writes") is False
+        assert tb._approve("e", risk="exec") is False
+
+        # granular: auto-approve reads + writes, still gate exec
+        tb.set_policy({"reads": True, "writes": True, "exec": False})
+        assert tb._approve("w", risk="writes") is True
+        assert tb._approve("e", risk="exec") is False
+        assert tb.auto_approve is False   # not ALL classes -> legacy flag stays False
+
+        # a real write is auto-approved under the writes class (no prompt)
+        before = len(confirmed)
+        res = tb.run("write_file", {"path": "a.txt", "content": "hi"})
+        assert res.ok and len(confirmed) == before, (res.output, confirmed)
+        # run_bash is exec -> gated -> confirm() is consulted and denies
+        res2 = tb.run("run_bash", {"command": "echo hi"})
+        assert (not res2.ok) and len(confirmed) > before, res2.output
+
+        # legacy {on}: auto_approve=True flips every class on
+        tb.auto_approve = True
+        assert tb.policy() == {"reads": True, "writes": True, "exec": True}
+        assert tb.auto_approve is True and tb._approve("e", risk="exec") is True
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def run_self_tests(ui) -> int:
     checks = [
         ("json extraction", _check_json_extraction),
@@ -1589,6 +1637,7 @@ def run_self_tests(ui) -> int:
         ("godmode fanout", _check_godmode_fanout),
         ("godmode all models/auth isolation", _check_godmode_all_models_and_auth_isolation),
         ("tools (sandbox/read/write/edit)", _check_tools),
+        ("risk-based approval policy", _check_approval_policy),
         ("browser web tools", _check_browser_web_tools),
         ("model consultation tool", _check_consult_models_tool),
         ("godmode panel diversity", _check_godmode_diversity),

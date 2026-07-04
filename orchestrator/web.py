@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from .agent import Agent
 from .config import FRONTIER_REF_NAME
 from .router import ModelRouter
+from .team import build_team
 from .tools import ToolBox
 
 
@@ -88,12 +89,13 @@ class WebUI:
         self._emit(type="advisor", task=str(task_id), model=str(model), detail=str(detail))
 
     def agent_usage(self, requests, cache_hits, models, elapsed,
-                    tokens=0, saved_usd=0.0) -> None:
+                    tokens=0, saved_usd=0.0, advisor_escalations=0) -> None:
         self._emit(type="usage", requests=requests, cache_hits=cache_hits,
                    models=list(models), elapsed=round(float(elapsed), 1),
                    tokens=int(tokens or 0),
                    tok_s=round((tokens / elapsed) if (tokens and elapsed > 0) else 0.0, 1),
-                   saved_usd=round(float(saved_usd or 0.0), 4))
+                   saved_usd=round(float(saved_usd or 0.0), 4),
+                   advisor_escalations=int(advisor_escalations or 0))
 
     # -- methods the ToolBox calls ---------------------------------------- #
     def tool_preview(self, title, body) -> None:
@@ -211,6 +213,8 @@ class App:
         self.leaderboard = getattr(registry, "leaderboard", None)
         self.run_lock = threading.Lock()
         self.busy = False
+        self._team_payload = None
+        self._team_at = 0.0
 
     # -- payloads --------------------------------------------------------- #
     def models_payload(self) -> dict:
@@ -238,13 +242,17 @@ class App:
         except Exception:
             routing["advisor"] = []
         tel = self.router.telemetry() if self.router is not None else {}
+        team = self.model_team_payload()
         return {
             "count": len(models),
             "providers": providers,
             "leaderboard": leaderboard,
             "routing": routing,
+            "model_team": team,
             "cwd": self.root,
             "auto": bool(getattr(self.toolbox, "auto_approve", False)),
+            "approval_policy": (self.toolbox.policy()
+                                if self.toolbox is not None else {}),
             "busy": self.busy,
             "savings": {
                 "saved_usd": tel.get("saved_usd", 0.0),
@@ -271,7 +279,32 @@ class App:
         tel["estimated"] = True
         tel["frontier_ref"] = FRONTIER_REF_NAME
         tel["leaderboard"] = board
+        tel["model_team"] = self.model_team_payload()
         return tel
+
+    def model_team_payload(self, force: bool = False) -> dict:
+        now = time.monotonic()
+        ttl = max(30, int(getattr(self.settings, "model_team_refresh_seconds", 900)))
+        if force or self._team_payload is None or (now - self._team_at) > ttl:
+            team = build_team(self.registry, self.settings,
+                              size=getattr(self.settings, "team_size", 10),
+                              probe=False)
+            payload = team.payload()
+            payload["current_model"] = (
+                self.router.models_used[-1].replace("cache:", "")
+                if self.router is not None and self.router.models_used else ""
+            )
+            advisor = [m for m in payload.get("members", [])
+                       if str(m.get("role", "")).lower().startswith("advisor")]
+            payload["advisor_free_model"] = advisor[0]["model"] if advisor else ""
+            self._team_payload = payload
+            self._team_at = now
+        payload = dict(self._team_payload)
+        payload["current_model"] = (
+            self.router.models_used[-1].replace("cache:", "")
+            if self.router is not None and self.router.models_used else ""
+        )
+        return payload
 
     # -- run -------------------------------------------------------------- #
     def start_run(self, goal: str) -> bool:
@@ -328,12 +361,45 @@ class _Handler(BaseHTTPRequestHandler):
     def app(self) -> App:
         return self.server.app  # type: ignore[attr-defined]
 
+    def _origin(self) -> str:
+        return (self.headers.get("Origin") or "").strip()
+
+    @staticmethod
+    def _origin_allowed(origin: str) -> bool:
+        if not origin:
+            return True
+        try:
+            parsed = urlparse(origin)
+        except Exception:
+            return False
+        if parsed.scheme == "moz-extension":
+            return True
+        if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
+            return True
+        return False
+
+    def _cors_origin(self) -> str:
+        origin = self._origin()
+        if not origin:
+            return ""
+        return origin if self._origin_allowed(origin) else ""
+
+    def _forbid_bad_origin(self) -> bool:
+        origin = self._origin()
+        if self._origin_allowed(origin):
+            return False
+        self._send(403, b"origin not allowed", "text/plain")
+        return True
+
     def _send(self, code, body: bytes, ctype="application/json"):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        cors = self._cors_origin()
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", cors)
+            self.send_header("Vary", "Origin")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -360,6 +426,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self.app.models_payload())
         elif path == "/api/stats":
             self._json(self.app.stats_payload())
+        elif path == "/api/model-team":
+            self._json(self.app.model_team_payload())
         elif path == "/api/events":
             self._sse()
         else:
@@ -370,7 +438,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        cors = self._cors_origin()
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", cors)
+            self.send_header("Vary", "Origin")
         self.end_headers()
         q = self.app.bus.subscribe()
         try:
@@ -391,6 +462,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- POST ------------------------------------------------------------- #
     def do_POST(self):
+        if self._forbid_bad_origin():
+            return
         path = urlparse(self.path).path
         data = self._body()
         if path == "/api/run":
@@ -400,9 +473,15 @@ class _Handler(BaseHTTPRequestHandler):
             ok = self.app.ui.resolve_approval(data.get("id"), data.get("approve"))
             self._json({"ok": ok})
         elif path == "/api/auto":
-            if self.app.toolbox is not None:
-                self.app.toolbox.auto_approve = bool(data.get("on"))
-            self._json({"ok": True, "auto": bool(data.get("on"))})
+            tb = self.app.toolbox
+            if tb is not None:
+                if isinstance(data.get("policy"), dict):
+                    tb.set_policy(data["policy"])          # granular {reads,writes,exec}
+                elif "on" in data:
+                    tb.auto_approve = bool(data.get("on"))  # legacy: all-or-nothing
+            policy = tb.policy() if tb is not None else {}
+            self._json({"ok": True, "auto": bool(tb is not None and tb.auto_approve),
+                        "policy": policy})
         elif path == "/api/browser_claim":
             self._json({"ok": self.app.browser.claim(data.get("id"))})
         elif path == "/api/browser_result":
@@ -412,9 +491,15 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- CORS preflight --------------------------------------------------- #
     def do_OPTIONS(self):
-        # Lets the Firefox extension (a different origin) POST JSON to the API.
+        # Lets the Firefox extension POST JSON while blocking arbitrary websites
+        # from driving the local backend via cross-origin requests.
+        if self._forbid_bad_origin():
+            return
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        cors = self._cors_origin()
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", cors)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Content-Length", "0")
@@ -510,6 +595,10 @@ aside{
 .route{font-size:12px;margin-bottom:8px}
 .route .role{color:var(--acc2);font-weight:600;text-transform:capitalize}
 .route .m{color:var(--mut);display:block;margin-left:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.team-row{font-size:12px;margin-bottom:9px}
+.team-row .role{color:var(--acc2);font-weight:600}
+.team-row .m{color:var(--mut);display:block;line-height:1.45;word-break:break-word}
+.team-status{font-size:12px;color:var(--mut);margin-bottom:10px;line-height:1.45}
 .content{flex:1;display:flex;flex-direction:column;min-width:0}
 #timeline{flex:1;overflow:auto;padding:24px 26px 8px;scroll-behavior:smooth}
 .welcome{max-width:680px;margin:6vh auto 0;text-align:center}
@@ -567,6 +656,9 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(110,168,254,.14
 .sw.on{background:var(--ok)}
 .sw::after{content:"";position:absolute;top:2px;left:2px;width:17px;height:17px;border-radius:50%;background:#fff;transition:.2s}
 .sw.on::after{left:19px}
+.pols{display:inline-flex;gap:6px}
+.pol{cursor:pointer;font-size:11px;padding:2px 9px;border-radius:999px;border:1px solid var(--panel-bd);color:var(--mut);user-select:none}
+.pol.on{background:var(--ok);color:#0a0e17;border-color:transparent;font-weight:600}
 .typing{display:inline-flex;gap:4px;align-items:center}
 .typing i{width:6px;height:6px;border-radius:50%;background:var(--acc);animation:bnc 1s infinite}
 .typing i:nth-child(2){animation-delay:.15s} .typing i:nth-child(3){animation-delay:.3s}
@@ -592,6 +684,7 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(110,168,254,.14
     <div class="sub" id="cwd">…</div>
   </div>
   <div class="spacer"></div>
+  <select class="pill" id="langsel" title="Language / Sprache"><option value="en">EN</option><option value="de">DE</option></select>
   <div class="pill"><span class="dot" id="statedot"></span><span id="statetxt">idle</span></div>
   <div class="pill" id="modelpill">…</div>
   <a class="pill" href="https://www.paypal.com/donate/?hosted_button_id=N4NJ5QYSY3GLC"
@@ -605,9 +698,13 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(110,168,254,.14
       <div class="kv"><span>Requests</span><span class="v" id="u-req">0</span></div>
       <div class="kv"><span>Cache hits</span><span class="v" id="u-cache">0</span></div>
       <div class="kv"><span>Elapsed</span><span class="v" id="u-time">0.0s</span></div>
+      <div class="kv"><span>Tokens/sec</span><span class="v" id="u-toks">usage unavailable</span></div>
+      <div class="kv"><span>Est. savings</span><span class="v" id="u-save">~$0.00</span></div>
+      <div class="kv"><span>Advisor escalations</span><span class="v" id="u-adv">0</span></div>
       <div class="kv"><span>Models used</span><span class="v" id="u-models">—</span></div>
     </div>
     <div class="card"><h3>Providers</h3><div id="providers"></div></div>
+    <div class="card"><h3>Top free model team</h3><div id="team"></div></div>
     <div class="card"><h3>Routing</h3><div id="routing"></div></div>
     <div class="card"><h3>Model leaderboard</h3><div id="leaderboard"></div></div>
   </aside>
@@ -626,7 +723,7 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(110,168,254,.14
         <button class="send" id="send">Run ▸</button>
       </div>
       <div class="toggle">
-        <div class="sw" id="autosw"></div><span id="autotxt">Auto-approve actions</span>
+        <div class="pols" id="pols"><span class="pol on" data-k="reads">reads</span><span class="pol" data-k="writes">writes</span><span class="pol" data-k="exec">exec</span></div><span id="autotxt">Auto-approve</span>
         <span class="spacer" style="flex:1"></span>
         <span id="hint">Shift+Enter for newline</span>
       </div>
@@ -646,6 +743,10 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(110,168,254,.14
 <script>
 const $=s=>document.querySelector(s), el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e;};
 const TL=$('#timeline'), GOAL=$('#goal'), SEND=$('#send');
+const MSG={en:{idle:'idle',working:'working…',unavail:'usage unavailable',teamOk:'active free team',teamBad:'degraded free team'},
+  de:{idle:'bereit',working:'arbeitet…',unavail:'Nutzung unbekannt',teamOk:'aktives freies Team',teamBad:'degradiertes freies Team'}};
+let LANG=(localStorage.getItem('ofo_lang')||((navigator.language||'en').toLowerCase().startsWith('de')?'de':'en'));
+const tr=k=>(MSG[LANG]&&MSG[LANG][k])||MSG.en[k]||k;
 const ICON={read_file:'📄',list_dir:'📁',write_file:'✏️',edit_file:'✏️',run_bash:'⚡',consult_models:'🧠',master_audio:'🎚️',finish:'✅',browser_tabs:'🗂️',browser_find_tab:'🔎',browser_read:'👁️',browser_open:'🌐',browser_fill:'⌨️',browser_click:'🖱️',browser_wait:'⏳',browser_eval:'🧩',web_search:'🔎',web_extract:'📰',web_crawl:'🕸️'};
 const CLS={read_file:'tb-read',list_dir:'tb-read',write_file:'tb-write',edit_file:'tb-write',run_bash:'tb-bash',consult_models:'tb-think',master_audio:'tb-audio',finish:'tb-finish',browser_tabs:'tb-web',browser_find_tab:'tb-web',browser_read:'tb-web',browser_open:'tb-web',browser_fill:'tb-web',browser_click:'tb-web',browser_wait:'tb-web',browser_eval:'tb-web',web_search:'tb-web',web_extract:'tb-web',web_crawl:'tb-web'};
 let running=false, started=0, autoApprove=false;
@@ -673,11 +774,12 @@ function addPreview(ev){clearWelcome();const w=el('div','item');const p=el('div'
 function addObs(ev){const o=el('div','obs '+(ev.ok?'ok':'err'),(ev.ok?'✓ ':'✗ ')+esc((ev.output||'').split('\n')[0].slice(0,260)));TL.appendChild(o);autoscroll();}
 function addNote(ev){const lv=ev.level==='warn'?'warn':ev.level==='error'?'error':'';TL.appendChild(el('div','note '+lv,esc(ev.text)));autoscroll();}
 function addFinish(ev){clearWelcome();const f=el('div','finish');f.appendChild(el('div','t','✅ Done'));f.appendChild(el('div','b',esc(ev.summary)));TL.appendChild(f);autoscroll();}
-function setRunning(on){running=on;SEND.disabled=on;$('#statedot').className='dot'+(on?' live':'');$('#statetxt').textContent=on?'working…':'idle';
+function setRunning(on){running=on;SEND.disabled=on;$('#statedot').className='dot'+(on?' live':'');$('#statetxt').textContent=on?tr('working'):tr('idle');
   if(on){started=Date.now();}else{loadModels();}}
 function updUsage(ev){$('#u-req').textContent=ev.requests;$('#u-cache').textContent=ev.cache_hits;
   $('#u-time').textContent=ev.elapsed+'s';const u=[...new Set((ev.models||[]).map(m=>m.replace('cache:','')))];
-  $('#u-models').textContent=u.length?u.length:'—';}
+  $('#u-models').textContent=u.length?u.length:'—';$('#u-toks').textContent=ev.tok_s?ev.tok_s+' tok/s':tr('unavail');
+  $('#u-save').textContent='~$'+Number(ev.saved_usd||0).toFixed(4)+' est.';$('#u-adv').textContent=ev.advisor_escalations||0;}
 
 function showApproval(ev){$('#approve-det').textContent=ev.summary;$('#overlay').classList.add('show');
   const done=ok=>{$('#overlay').classList.remove('show');fetch('/api/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:ev.id,approve:ok})});};
@@ -695,20 +797,27 @@ SEND.onclick=send;
 GOAL.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
 GOAL.addEventListener('input',()=>{GOAL.style.height='auto';GOAL.style.height=Math.min(GOAL.scrollHeight,160)+'px';});
 
-function setAuto(on){autoApprove=on;$('#autosw').className='sw'+(on?' on':'');
-  $('#autotxt').textContent=on?'Auto-approve: ON':'Auto-approve actions';}
-$('#autosw').onclick=()=>{const on=!autoApprove;setAuto(on);
-  fetch('/api/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on})});};
+let policy={reads:true,writes:false,exec:false};
+function renderPolicy(p){policy=Object.assign({reads:true,writes:false,exec:false},p||{});
+  document.querySelectorAll('#pols .pol').forEach(el=>{el.className='pol'+(policy[el.dataset.k]?' on':'');});}
+document.querySelectorAll('#pols .pol').forEach(el=>{el.onclick=()=>{policy[el.dataset.k]=!policy[el.dataset.k];renderPolicy(policy);
+  fetch('/api/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({policy})});};});
 
 function loadModels(){fetch('/api/models').then(r=>r.json()).then(d=>{
   $('#cwd').textContent=d.cwd; $('#modelpill').textContent=d.count+' models · '+Object.keys(d.providers).length+' providers';
-  setAuto(!!d.auto);
+  renderPolicy(d.approval_policy||{});
   const P=$('#providers');P.innerHTML='';Object.entries(d.providers).sort((a,b)=>b[1]-a[1]).forEach(([k,v])=>{
     const r=el('div','prov');r.appendChild(el('span','pdot'));r.appendChild(el('span',null,esc(k)));
     const sp=el('span','spacer');sp.style.flex='1';r.appendChild(sp);r.appendChild(el('span','meta',v+''));P.appendChild(r);});
   const R=$('#routing');R.innerHTML='';Object.entries(d.routing).forEach(([role,ms])=>{
     const r=el('div','route');r.appendChild(el('span','role',role));
     r.appendChild(el('span','m',esc((ms[0]||'—'))));R.appendChild(r);});
+  const T=$('#team');T.innerHTML='';const mt=d.model_team||{};const members=mt.members||[];
+  T.appendChild(el('div','team-status',esc((mt.degraded?tr('teamBad'):tr('teamOk'))+' · '+(mt.healthy_free||0)+'/'+(mt.size||10)+' healthy · free-only '+(mt.free_only_active?'on':'off')+' · advisor '+(mt.advisor_mode||'—')+' · '+(mt.selection_policy||''))));
+  members.slice(0,10).forEach(m=>{const r=el('div','team-row');r.appendChild(el('div','role',esc(m.role||'')));
+    const fb=(m.fallback_order||m.fallbacks||[]).slice(0,2).join(', ');
+    const tier=m.classification_tier?('tier '+m.classification_tier+' '):'';
+    r.appendChild(el('div','m',esc((m.model||'')+' · '+(m.provider||'')+' · score '+(m.score||0)+' · '+tier+(m.free_classification||m.free_kind||'')+' · '+(m.reason||'')+(fb?' · fallback: '+fb:'')+(m.warning?' · '+m.warning:''))));T.appendChild(r);});
   const L=$('#leaderboard');L.innerHTML='';if(!d.leaderboard.length){L.innerHTML='<div class="meta" style="color:var(--mut);font-size:12px">No stats yet — run a task.</div>';}
   d.leaderboard.forEach(m=>{const tot=m.ok+m.fail||1;const row=el('div','lb-row');
     row.appendChild(el('div','mid',esc(m.id)));
@@ -723,6 +832,7 @@ const C=$('#chips');CHIPS.forEach(t=>{const c=el('div','chip',t);c.onclick=()=>{
 
 const ev=new EventSource('/api/events');
 ev.onmessage=e=>{try{handle(JSON.parse(e.data));}catch(x){}};
+$('#langsel').value=LANG;$('#langsel').onchange=e=>{LANG=e.target.value;localStorage.setItem('ofo_lang',LANG);setRunning(running);loadModels();};
 loadModels();setInterval(()=>{if(running){$('#u-time').textContent=((Date.now()-started)/1000).toFixed(1)+'s';}},200);
 </script>
 </body>

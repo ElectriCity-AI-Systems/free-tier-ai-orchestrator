@@ -478,10 +478,14 @@
       .catch(() => { setOnline(false); Render.addNote(TL(), { level: 'error', text: OFOI18N.t('backendOffline') }); });
   }
 
-  function setAuto(on) {
-    autoApprove = on;
-    $('#autosw').className = 'sw' + (on ? ' on' : '');
-    $('#autotxt').textContent = on ? OFOI18N.t('autoOn') : OFOI18N.t('autoApprove');
+  // Risk-based approval policy: auto-approve reads, gate writes/exec (default).
+  // A model id / warning is never HTML — only class names are toggled here.
+  let policy = { reads: true, writes: false, exec: false };
+  function renderPolicy(p) {
+    policy = Object.assign({ reads: true, writes: false, exec: false }, p || {});
+    document.querySelectorAll('#pols .pol').forEach(el => {
+      el.className = 'pol' + (policy[el.dataset.k] ? ' on' : '');
+    });
   }
 
   // ---- models / stats sidebar ------------------------------------------- //
@@ -493,7 +497,7 @@
 
     $('#cwd').textContent = d.cwd;
     $('#modelpill').textContent = d.count + ' models · ' + Object.keys(d.providers).length + ' providers';
-    setAuto(!!d.auto);
+    renderPolicy(d.approval_policy || {});
 
     const P = $('#providers'); P.innerHTML = '';
     Object.entries(d.providers).sort((a, b) => b[1] - a[1]).forEach(([k, v]) => {
@@ -662,7 +666,13 @@
     $('#send').onclick = send;
     $('#goal').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
     $('#goal').addEventListener('input', autoresize);
-    $('#autosw').onclick = () => { const on = !autoApprove; setAuto(on); OFO.apiPost('/api/auto', { on }, base).catch(() => {}); };
+    document.querySelectorAll('#pols .pol').forEach(el => {
+      el.onclick = () => {
+        policy[el.dataset.k] = !policy[el.dataset.k];
+        renderPolicy(policy);
+        OFO.apiPost('/api/auto', { policy }, base).catch(() => {});
+      };
+    });
     $('#statsbtn').onclick = () => $('#aside').classList.toggle('open');
     $('#permbtn').onclick = requestPerm;
     if (OFO.ext.permissions && OFO.ext.permissions.onAdded) OFO.ext.permissions.onAdded.addListener(checkPerm);

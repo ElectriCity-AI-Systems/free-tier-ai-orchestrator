@@ -45,6 +45,18 @@ TOOL_SPEC = """- list_dir   {"path": "."}                         list files in 
 - run_bash   {"command": "pytest -q"}              run a shell command in the working dir
 - consult_models {"prompt": "ask several diverse models for strategy", "role": "all", "max_models": 8}  consult a diverse panel of models (default ~8) and synthesize advice; raise max_models to widen
 - master_audio {"path": "track.wav", "output": "track_tunecore_master.wav", "profile": "tunecore"}  create a mastered 44.1k/16-bit stereo WAV with ffmpeg
+- browser_tabs  {"query": "bing", "limit": 20}       list/filter the user's open browser tabs (id, url, title)
+- browser_find_tab {"query": "bing webmaster"}       find the best matching browser tab by title/url
+- browser_read  {"what": "text"}                    read a tab (active by default; what=text|html|links|title; pass "tabId" to target another)
+- web_search   {"query": "best sources about ...", "engine": "duckduckgo", "limit": 8}  search the web in the attached browser and return result URLs/snippets
+- web_extract  {"url": "https://example.com", "what": "text", "selector": "main"}  open/read one webpage or selected content/links
+- web_crawl    {"url": "https://example.com", "max_pages": 5, "depth": 1, "same_domain": true}  crawl pages in the attached browser and return text/link summaries
+- browser_open  {"url": "https://example.com"}      navigate the active tab to a URL and return its text (use once per query when looping)
+- browser_fill  {"selector": "#field", "value": "x"}  type a value into a form field (CSS selector)
+- browser_click {"selector": "button[type=submit]"} click an element
+- browser_wait  {"selector": ".results", "timeout_ms": 8000}  wait until an element appears
+- browser_eval  {"code": "return [...document.querySelectorAll('td')].map(e=>e.innerText)"}  run JS in the page; return a JSON-serialisable result
+- browser_pause {"message": "Solve the CAPTCHA, then click Continue"}  PAUSE for the human: shows a Continue button in the sidebar and blocks until the user clicks it (use so the USER can solve a CAPTCHA/login; never try to auto-solve a CAPTCHA)
 - finish     {"summary": "what was accomplished"}  stop; you are done"""
 
 
@@ -68,15 +80,46 @@ class ToolBox:
     def __init__(self, settings, ui, root: str,
                  allow_outside: bool = False, allow_bash: bool = True,
                  auto_approve: bool = False,
-                 model_consultant: Optional[Callable] = None):
+                 model_consultant: Optional[Callable] = None,
+                 browser_bridge: Optional[Callable] = None):
         self.s = settings
         self.ui = ui
         self.root = os.path.abspath(root)
         self.allow_outside = allow_outside
         self.allow_bash = allow_bash
-        self.auto_approve = auto_approve
+        # Per-risk approval policy. auto_approve=True means auto-approve every
+        # class (backward compatible); False means ask for every side effect.
+        self._policy = {"reads": bool(auto_approve),
+                        "writes": bool(auto_approve),
+                        "exec": bool(auto_approve)}
         self.model_consultant = model_consultant
+        self.browser_bridge = browser_bridge   # callable(command: dict, timeout) -> dict
         self._undo_stack = []  # (abs_path, previous_content_or_None) for /undo
+
+    # -- approval policy --------------------------------------------------- #
+    _RISK_KEYS = {"read": "reads", "reads": "reads", "write": "writes",
+                  "writes": "writes", "exec": "exec"}
+
+    @property
+    def auto_approve(self) -> bool:
+        """Legacy flag: True only when EVERY risk class auto-approves."""
+        return all(self._policy.values())
+
+    @auto_approve.setter
+    def auto_approve(self, value) -> None:
+        flag = bool(value)
+        self._policy = {"reads": flag, "writes": flag, "exec": flag}
+
+    def policy(self) -> dict:
+        return dict(self._policy)
+
+    def set_policy(self, policy) -> dict:
+        """Merge a {reads,writes,exec} policy (unknown keys ignored)."""
+        if isinstance(policy, dict):
+            for key in ("reads", "writes", "exec"):
+                if key in policy:
+                    self._policy[key] = bool(policy[key])
+        return self.policy()
 
     # -- metadata ---------------------------------------------------------- #
     def names(self):
@@ -86,6 +129,11 @@ class ToolBox:
             base.add("run_bash")
         if self.model_consultant is not None:
             base.add("consult_models")
+        if self.browser_bridge is not None:
+            base.update({"browser_tabs", "browser_find_tab", "browser_read",
+                         "browser_open", "browser_fill", "browser_click",
+                         "browser_wait", "browser_eval", "browser_pause",
+                         "web_search", "web_extract", "web_crawl"})
         return base
 
     def spec(self) -> str:
@@ -94,6 +142,9 @@ class ToolBox:
             if "run_bash" in line and not self.allow_bash:
                 continue
             if "consult_models" in line and self.model_consultant is None:
+                continue
+            if (("browser_" in line or "web_" in line)
+                    and self.browser_bridge is None):
                 continue
             lines.append(line)
         return "\n".join(lines)
@@ -119,8 +170,11 @@ class ToolBox:
             return text
         return text[:cap] + "\n… [truncated %d more chars]" % (len(text) - cap)
 
-    def _approve(self, summary: str) -> bool:
-        if self.auto_approve:
+    def _approve(self, summary: str, risk: str = "writes") -> bool:
+        # The risk class decides auto-approval; every side effect stays gated
+        # unless its class is enabled. The dangerous-command floor (in _run_bash)
+        # is separate and always prompts regardless of policy.
+        if self._policy.get(self._RISK_KEYS.get(risk, "writes"), False):
             self.ui.note("[auto-approved] " + summary)
             return True
         return self.ui.confirm(summary, assume_yes=False)
@@ -182,6 +236,18 @@ class ToolBox:
                 "consult_models": self._consult_models,
                 "master_audio": self._master_audio,
                 "run_bash": self._run_bash,
+                "browser_tabs": self._browser_tabs,
+                "browser_find_tab": self._browser_find_tab,
+                "browser_read": self._browser_read,
+                "browser_open": self._browser_open,
+                "browser_fill": self._browser_fill,
+                "browser_click": self._browser_click,
+                "browser_wait": self._browser_wait,
+                "browser_eval": self._browser_eval,
+                "browser_pause": self._browser_pause,
+                "web_search": self._web_search,
+                "web_extract": self._web_extract,
+                "web_crawl": self._web_crawl,
             }.get(name)
             if handler is None:
                 return ToolResult(False, "unknown tool '%s'" % name)
@@ -267,7 +333,7 @@ class ToolBox:
             if not self.ui.confirm("Run POTENTIALLY DESTRUCTIVE command? -> %s"
                                    % command, assume_yes=False):
                 return ToolResult(False, "permission denied (dangerous command)")
-        elif not self._approve("run: %s" % command):
+        elif not self._approve("run: %s" % command, risk="exec"):
             return ToolResult(False, "permission denied by user")
         try:
             proc = subprocess.run(
@@ -305,6 +371,183 @@ class ToolBox:
             return ToolResult(False, "permission denied by user")
         result = self.model_consultant(prompt.strip(), role=role, max_models=max_models)
         return ToolResult(True, self._truncate(str(result)))
+
+    # -- browser control (only when a browser bridge is attached) --------- #
+    def _browser_call(self, op, payload, summary=None, write=False, timeout=30.0,
+                      risk="writes") -> ToolResult:
+        if self.browser_bridge is None:
+            return ToolResult(False, "browser control is not available (open the extension sidebar)")
+        if write:
+            self.ui.tool_preview("browser:" + op, summary or json.dumps(payload)[:600])
+            if not self._approve(summary or ("browser %s?" % op), risk=risk):
+                return ToolResult(False, "permission denied by user")
+        command = dict(payload)
+        command["op"] = op
+        try:
+            result = self.browser_bridge(command, timeout)
+        except Exception as exc:  # noqa: BLE001 - never crash the agent loop
+            return ToolResult(False, "browser bridge error: %s" % exc)
+        if not isinstance(result, dict):
+            return ToolResult(False, "unexpected browser result")
+        ok = bool(result.get("ok", True))
+        out = result.get("output")
+        if out is None:
+            out = {k: v for k, v in result.items() if k != "ok"}
+        if not isinstance(out, str):
+            out = json.dumps(out, ensure_ascii=False, default=str)
+        return ToolResult(ok, self._truncate(out))
+
+    def _browser_tabs(self, args) -> ToolResult:
+        return self._browser_call("tabs", {
+            "query": args.get("query") or args.get("q"),
+            "limit": self._web_int(args, "limit", 30, 1, 200),
+            "active_first": self._web_bool(args.get("active_first"), True),
+        })
+
+    def _browser_find_tab(self, args) -> ToolResult:
+        query = str(args.get("query") or args.get("q") or "").strip()
+        if not query:
+            return ToolResult(False, "browser_find_tab needs a non-empty 'query'")
+        return self._browser_call("find_tab", {
+            "query": query,
+            "limit": self._web_int(args, "limit", 10, 1, 50),
+            "activate": self._web_bool(args.get("activate"), False),
+        })
+
+    def _browser_read(self, args) -> ToolResult:
+        return self._browser_call("read", {"tabId": args.get("tabId"),
+                                           "what": str(args.get("what") or "text")})
+
+    def _browser_open(self, args) -> ToolResult:
+        url = str(args.get("url") or "").strip()
+        if not url:
+            return ToolResult(False, "browser_open needs a 'url'")
+        return self._browser_call("open", {"url": url, "newtab": bool(args.get("newtab", False))},
+                                  summary="open browser tab -> %s" % url, write=True, timeout=45.0)
+
+    def _browser_fill(self, args) -> ToolResult:
+        sel = args.get("selector")
+        if not sel:
+            return ToolResult(False, "browser_fill needs a 'selector'")
+        val = args.get("value")
+        return self._browser_call("fill", {"selector": str(sel),
+                                           "value": "" if val is None else str(val),
+                                           "tabId": args.get("tabId")},
+                                  summary="fill %s = %r" % (sel, val), write=True)
+
+    def _browser_click(self, args) -> ToolResult:
+        sel = args.get("selector")
+        if not sel:
+            return ToolResult(False, "browser_click needs a 'selector'")
+        return self._browser_call("click", {"selector": str(sel), "tabId": args.get("tabId")},
+                                  summary="click %s" % sel, write=True)
+
+    def _browser_wait(self, args) -> ToolResult:
+        try:
+            timeout_ms = int(args.get("timeout_ms", 8000) or 8000)
+        except (TypeError, ValueError):
+            timeout_ms = 8000
+        return self._browser_call("wait", {"selector": args.get("selector"),
+                                           "tabId": args.get("tabId"), "timeout_ms": timeout_ms},
+                                  timeout=max(10.0, timeout_ms / 1000.0 + 5.0))
+
+    def _browser_eval(self, args) -> ToolResult:
+        code = args.get("code")
+        if not code or not isinstance(code, str):
+            return ToolResult(False, "browser_eval needs JS 'code' (string)")
+        return self._browser_call("eval", {"code": code, "tabId": args.get("tabId")},
+                                  summary="run JS in the page (%d chars)" % len(code),
+                                  write=True, timeout=60.0, risk="exec")
+
+    def _browser_pause(self, args) -> ToolResult:
+        # Human-in-the-loop: the sidebar shows a Continue button and blocks until
+        # the USER clicks it, so they can solve a CAPTCHA / log in / pick something
+        # by hand. We never auto-solve a CAPTCHA.
+        msg = str(args.get("message")
+                  or "Action needed in the page (e.g. solve the CAPTCHA), then click Continue.")
+        try:
+            timeout = float(args.get("timeout") or 300.0)
+        except (TypeError, ValueError):
+            timeout = 300.0
+        return self._browser_call("pause", {"message": msg, "button": args.get("button")},
+                                  timeout=max(15.0, min(timeout, 600.0)))
+
+    def _web_int(self, args, key, default, low, high) -> int:
+        try:
+            value = int(args.get(key, default) if args.get(key, default) is not None else default)
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, value))
+
+    @staticmethod
+    def _web_bool(value, default=False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(value)
+
+    def _web_search(self, args) -> ToolResult:
+        query = str(args.get("query") or args.get("q") or "").strip()
+        if not query:
+            return ToolResult(False, "web_search needs a non-empty 'query'")
+        engine = str(args.get("engine") or "duckduckgo").strip().lower()
+        limit = self._web_int(args, "limit", 8, 1, 20)
+        payload = {
+            "query": query,
+            "engine": engine,
+            "limit": limit,
+            "newtab": self._web_bool(args.get("newtab"), False),
+            "tabId": args.get("tabId"),
+        }
+        return self._browser_call("search", payload,
+                                  summary="search web for: %s" % query,
+                                  write=True, timeout=60.0)
+
+    def _web_extract(self, args) -> ToolResult:
+        url = str(args.get("url") or "").strip()
+        what = str(args.get("what") or "text").strip().lower()
+        if what not in ("text", "html", "links", "title"):
+            what = "text"
+        payload = {
+            "url": url or None,
+            "what": what,
+            "selector": args.get("selector"),
+            "selectors": args.get("selectors"),
+            "max_chars": self._web_int(args, "max_chars", 30000, 1000, 100000),
+            "tabId": args.get("tabId"),
+            "newtab": self._web_bool(args.get("newtab"), False),
+        }
+        summary = "open/read webpage -> %s" % url if url else "read active webpage"
+        return self._browser_call("extract", payload, summary=summary,
+                                  write=bool(url), timeout=60.0 if url else 30.0)
+
+    def _web_crawl(self, args) -> ToolResult:
+        urls = args.get("urls")
+        if isinstance(urls, str):
+            urls = [urls]
+        elif not isinstance(urls, list):
+            urls = []
+        url = str(args.get("url") or args.get("start_url") or "").strip()
+        if url:
+            urls = [url] + [u for u in urls if str(u).strip() != url]
+        clean_urls = [str(u).strip() for u in urls if str(u).strip()]
+        payload = {
+            "urls": clean_urls,
+            "max_pages": self._web_int(args, "max_pages", 5, 1, 20),
+            "depth": self._web_int(args, "depth", 1, 0, 3),
+            "same_domain": self._web_bool(args.get("same_domain"), True),
+            "max_chars": self._web_int(args, "max_chars", 12000, 1000, 50000),
+            "delay_ms": self._web_int(args, "delay_ms", 600, 0, 5000),
+            "tabId": args.get("tabId"),
+            "newtab": self._web_bool(args.get("newtab"), False),
+        }
+        target = ", ".join(clean_urls[:3]) if clean_urls else "active tab"
+        return self._browser_call("crawl", payload,
+                                  summary="crawl web from: %s" % target,
+                                  write=True, timeout=max(60.0, payload["max_pages"] * 20.0))
 
     # -- audio ------------------------------------------------------------- #
     @staticmethod
