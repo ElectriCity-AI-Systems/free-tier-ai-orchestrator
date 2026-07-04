@@ -25,7 +25,9 @@ from .config import (API_KEY_ENV, KEYLESS_PROVIDERS, PROVIDER_ENV,
 from .godmode_catalog import format_godmode_catalog
 from .godmode import GodMode, format_report
 from .orchestrator import Orchestrator
-from .registry import (ROLE_CODER, ROLE_GENERAL, ROLE_REASONING, ModelRegistry)
+from .registry import (MOONSHOT_KIMI_ABSENT_NOTE, ROLE_CODER, ROLE_GENERAL,
+                       ROLE_REASONING, ModelRegistry, _is_paid_route,
+                       moonshot_kimi_free_ids)
 from .repl import run_repl
 from .router import ModelRouter
 from .tools import ToolBox
@@ -138,6 +140,21 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Comma-separated provider allow-list (default: all keyed providers).")
     s.add_argument("--free-only", action="store_true",
                    help="Use ONLY zero-price / free-API-tier models — never spend paid credits.")
+    s.add_argument("--auto-free-team", action="store_true",
+                   help="Build the dynamic Top-N free/free-tier collaboration team "
+                        "(default behaviour; use with --show-model-team to inspect it).")
+    s.add_argument("--team-size", type=int, default=None,
+                   help="Free-model collaboration team size (default 10, max role slots 10).")
+    s.add_argument("--refresh-model-team", action="store_true",
+                   help="Run lightweight capability probes before ranking the free model team.")
+    s.add_argument("--show-model-team", action="store_true",
+                   help="Show the active dynamic free-model team and exit.")
+    s.add_argument("--show-free-candidates", action="store_true",
+                   help="Show all discovered verified free/free-tier candidates, sorted by "
+                        "selection score, and exit.")
+    s.add_argument("--explain-model-selection", action="store_true",
+                   help="Explain why free/free-tier candidates were selected or excluded "
+                        "from the Top-N team.")
     s.add_argument("--dream-team", action="store_true",
                    help="Focus on the best GPT / Claude / Gemini / Kimi models and let them "
                         "collaborate; free routes first, paid only as fallback "
@@ -232,6 +249,12 @@ def _settings_from_args(args) -> Settings:
         s.enable_stats = False
     if args.free_only:
         s.free_only = True
+    if args.auto_free_team:
+        s.auto_free_team = True
+    if args.team_size is not None:
+        s.team_size = max(1, min(10, args.team_size))
+    if args.refresh_model_team:
+        s.refresh_model_team = True
     if args.dream_team or os.environ.get("OFO_DREAM_TEAM", "").strip().lower() in ("1", "true", "yes", "on"):
         s.dream_team = True
     if args.eval_samples is not None:
@@ -424,6 +447,30 @@ def _run_godmode(args, settings, client, registry, ui) -> int:
     return 0 if result.successful else 3
 
 
+def _run_model_team(args, settings, client, registry, ui) -> int:
+    from .team import build_team, format_team
+    team = build_team(registry, settings, size=settings.team_size,
+                      probe=settings.refresh_model_team, client=client, ui=ui)
+    ui.plain(format_team(team))
+    if not moonshot_kimi_free_ids(registry.models):
+        ui.note(MOONSHOT_KIMI_ABSENT_NOTE)
+    if not team.members:
+        ui.error("No healthy free/free-tier model is available. Add a free provider "
+                 "key, refresh provider access, or retry later.")
+        return 1
+    return 0 if not team.degraded else 3
+
+
+def _run_free_candidates(args, settings, registry, ui) -> int:
+    from .team import format_free_candidates
+    ui.plain(format_free_candidates(
+        registry, settings,
+        explain=bool(args.explain_model_selection),
+        size=settings.team_size,
+    ))
+    return 0
+
+
 def _build_model_consultant(settings, router, registry, ui):
     def consult(prompt: str, role: str = "all", max_models=None) -> str:
         role = role if role in (ROLE_REASONING, ROLE_CODER, ROLE_GENERAL, "all") else "all"
@@ -565,10 +612,29 @@ def main(argv=None) -> int:
 
     leaderboard = _setup_stats(settings, registry)
 
+    free_routes = [m for m in registry.models if not _is_paid_route(m)]
+    if not free_routes:
+        ui.error("No verified no-cost/free-tier worker model is available. "
+                 "Credit-backed or unknown-cost models are not used silently.")
+        ui.note("Add an OpenRouter :free/zero-price model, Gemini free-tier key, "
+                "or a local provider; paid/frontier advisor use remains explicit.")
+        return 1
+    if not any(registry.available(m.id) for m in free_routes):
+        ui.error("No healthy free/free-tier worker model is available right now.")
+        ui.note("Wait for provider cooldowns to clear, refresh the model team, or add "
+                "another free provider.")
+        return 1
+    if not moonshot_kimi_free_ids(registry.models):
+        ui.note(MOONSHOT_KIMI_ABSENT_NOTE)  # no invented ids; OpenRouter moonshotai/*:free counts
+
     if args.list_models:
         ui.models_table(registry.models, registry,
                         [ROLE_REASONING, ROLE_CODER, ROLE_GENERAL])
         return 0
+    if args.show_model_team:
+        return _run_model_team(args, settings, client, registry, ui)
+    if args.show_free_candidates or args.explain_model_selection:
+        return _run_free_candidates(args, settings, registry, ui)
     if args.stats:
         ui.leaderboard_table(leaderboard.top(20) if leaderboard else [])
         return 0

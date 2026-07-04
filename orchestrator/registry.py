@@ -18,6 +18,7 @@ from .config import PROVIDER_ORDER, Settings
 ROLE_GENERAL = "general"
 ROLE_CODER = "coder"
 ROLE_REASONING = "reasoning"
+ROLE_SAFETY = "safety"
 # Not a per-model capability tag: the advisor is *selected* (best available model
 # under the free/paid policy) via ModelRegistry.select_advisor(), so escalation
 # gets a genuinely stronger second opinion than the workers.
@@ -53,16 +54,23 @@ QUALITY_TABLE = [
     ("qwen3.7", 90, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("qwen3p7", 90, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("qwen3", 89, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("qwen-coder", 89, {ROLE_CODER, ROLE_GENERAL, ROLE_REASONING}),
     ("qwen-2.5-coder", 88, {ROLE_CODER, ROLE_GENERAL}),
     ("qwen2.5-coder", 88, {ROLE_CODER, ROLE_GENERAL}),
     ("glm-5.2", 92, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("glm-5p2", 92, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("glm-5", 88, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("glm-4.6", 86, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("glm-4.5", 85, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("z-ai", 84, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("kimi-k2.7-code", 91, {ROLE_CODER, ROLE_GENERAL, ROLE_REASONING}),
     ("kimi-k2p7-code", 91, {ROLE_CODER, ROLE_GENERAL, ROLE_REASONING}),
     ("kimi-k2.7", 91, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("kimi-k2p7", 91, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("kimi-k2.6-code", 90, {ROLE_CODER, ROLE_GENERAL, ROLE_REASONING}),
+    ("kimi-k2p6-code", 90, {ROLE_CODER, ROLE_GENERAL, ROLE_REASONING}),
+    ("kimi-k2.6", 90, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
+    ("kimi-k2p6", 90, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("kimi-k2", 89, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("kimi", 88, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
     ("minimax-m3", 90, {ROLE_GENERAL, ROLE_CODER, ROLE_REASONING}),
@@ -71,8 +79,10 @@ QUALITY_TABLE = [
     ("llama-4", 88, {ROLE_GENERAL, ROLE_REASONING}),
     ("llama-3.3-70b", 86, {ROLE_GENERAL, ROLE_REASONING}),
     ("qwq", 87, {ROLE_REASONING}),
+    ("gemini-2.5-flash-lite", 87, {ROLE_GENERAL, ROLE_REASONING, ROLE_CODER}),
     ("gemini-2.5-flash", 88, {ROLE_GENERAL, ROLE_REASONING, ROLE_CODER}),
     ("gemini-2.0-flash", 86, {ROLE_GENERAL}),
+    ("gemini", 82, {ROLE_GENERAL, ROLE_REASONING}),
     ("llama-3.3", 85, {ROLE_GENERAL}),
     ("nemotron", 84, {ROLE_GENERAL, ROLE_REASONING}),
     ("sonar-deep-research", 90, {ROLE_GENERAL, ROLE_REASONING}),
@@ -93,15 +103,32 @@ DEFAULT_SCORE = 60
 DREAM_TEAM_FAMILIES = ("gpt", "claude", "gemini", "kimi", "moonshot")
 _PAID_DIRECT_PROVIDERS = ("openai", "anthropic")
 DREAM_TEAM_PAID_PENALTY = 15.0
+FREE_TIER_SELECTION_POLICY = (
+    "paid-provider free-tier preferred first, then verified free routes"
+)
+ROUTER_FALLBACK_IDS = {
+    "openrouter/free", "openrouter/auto",
+    "openrouter:openrouter/free", "openrouter:openrouter/auto",
+}
+FREE_CLASSIFICATION_TIERS = {
+    1: "Tier 1 paid-provider free-tier / quota-limited",
+    2: "Tier 2 verified free",
+    3: "Tier 3 OpenRouter :free",
+    4: "Tier 4 open/free weights",
+    5: "Tier 5 router fallback / degraded",
+}
 
 # Capability hints derived straight from the model id, so unknown but
 # clearly-named models still get routed sensibly.
 DERIVED_TAGS = [
     ("coder", ROLE_CODER), ("-code", ROLE_CODER), ("code-", ROLE_CODER),
     ("codex", ROLE_CODER), ("gpt-", ROLE_GENERAL), ("claude", ROLE_GENERAL),
+    ("gemini-", ROLE_GENERAL), ("glm-", ROLE_GENERAL), ("qwen", ROLE_GENERAL),
     ("sonnet", ROLE_GENERAL), ("opus", ROLE_REASONING), ("sonar", ROLE_GENERAL),
     ("r1", ROLE_REASONING), ("reason", ROLE_REASONING),
     ("think", ROLE_REASONING), ("qwq", ROLE_REASONING),
+    ("safety", ROLE_SAFETY), ("safe", ROLE_SAFETY), ("moderation", ROLE_SAFETY),
+    ("policy", ROLE_SAFETY), ("guard", ROLE_SAFETY),
     ("instruct", ROLE_GENERAL), ("chat", ROLE_GENERAL), ("-it", ROLE_GENERAL),
 ]
 
@@ -138,35 +165,150 @@ class _Health:
     successes: int = 0
 
 
-def _is_free(model: dict) -> bool:
-    if model.get("free_tier"):
-        return True
+def _catalogue_free_kind(model: dict) -> str:
+    kind = str(model.get("free_kind") or "").strip().lower()
+    if kind:
+        return kind
     mid = model.get("id", "")
     if mid.endswith(":free"):
-        return True
+        return "zero"
     pricing = model.get("pricing", {}) or {}
+    if "prompt" not in pricing and "completion" not in pricing:
+        return "free_api" if model.get("free_tier") else "unknown"
     try:
         prompt = float(pricing.get("prompt", "0") or 0)
         completion = float(pricing.get("completion", "0") or 0)
     except (TypeError, ValueError):
-        return False
-    return prompt == 0.0 and completion == 0.0
+        return "unknown"
+    if prompt == 0.0 and completion == 0.0:
+        return "zero"
+    return "paid"
+
+
+def _is_free(model: dict) -> bool:
+    return _catalogue_free_kind(model) in (
+        "zero", "free_api", "local", "open", "no_cost", "credits")
 
 
 def _is_paid_route(m) -> bool:
     """Best-effort: does actually *using* this model cost money?
 
-    The direct OpenAI/Anthropic APIs have no free tier, so anything served
-    through them is billed. OpenRouter routes are free only when the id ends in
-    ``:free``; a ``credits`` tier is paid. Gemini/Moonshot keep a free quota.
+    Unknown / credit-backed / frontier routes are treated as paid. Only explicit
+    zero-price, free-API-tier, or local routes are considered free for automatic
+    worker/team selection. This is intentionally conservative: provider
+    catalogues are the source of truth, and an unknown cost is not silently
+    assumed to be free.
     """
     if m.provider in _PAID_DIRECT_PROVIDERS:
         return True
-    if m.free_kind == "credits":
+    kind = getattr(m, "free_kind", "") or ""
+    if kind in ("zero", "free_api", "local", "open", "no_cost"):
+        return False
+    if kind in ("credits", "paid", "frontier", "unknown", ""):
         return True
-    if m.provider == "openrouter" and not m.id.endswith(":free"):
-        return True
-    return False
+    return True
+
+
+def _model_value(m, name: str) -> str:
+    if isinstance(m, dict):
+        return str(m.get(name, "") or "")
+    return str(getattr(m, name, "") or "")
+
+
+def is_router_fallback(m) -> bool:
+    ids = {
+        _model_value(m, "id").lower().strip(),
+        _model_value(m, "upstream_id").lower().strip(),
+    }
+    return bool(ids & ROUTER_FALLBACK_IDS)
+
+
+def free_classification_tier(m) -> int:
+    """Conservative ordering tier for automatic free-model ranking."""
+    if is_router_fallback(m):
+        return 5
+    kind = _model_value(m, "free_kind").lower()
+    provider = _model_value(m, "provider").lower()
+    if kind == "free_api":
+        return 1
+    if kind == "zero":
+        return 3 if provider == "openrouter" else 2
+    if kind in ("local", "open", "no_cost"):
+        return 4
+    return 99
+
+
+def free_classification_tier_label(m) -> str:
+    return FREE_CLASSIFICATION_TIERS.get(
+        free_classification_tier(m), "unknown-cost")
+
+
+def free_tier_preference_bonus(m) -> float:
+    """Small tier nudge: role suitability can still outweigh it."""
+    tier = free_classification_tier(m)
+    return {
+        1: 9.0,     # paid-provider free tier / quota-limited
+        2: 6.0,     # verified zero-cost API route
+        3: 4.0,     # OpenRouter :free / zero-price route
+        4: 2.0,     # local/open/no-cost route
+        5: -1000.0, # emergency fallback only
+    }.get(tier, 0.0)
+
+
+def latency_score_delta(latency: float, threshold: float) -> float:
+    """Score delta from a model's MEASURED latency vs the primary threshold.
+
+    Unmeasured latency returns 0 (neutral), so an unmeasured model never unfairly
+    beats a measured-healthy one; a measured-fast model gets a small edge and a
+    measured-slow model a capped penalty that demotes it from primary roles.
+    """
+    if not latency or threshold <= 0:
+        return 0.0
+    if latency <= threshold * 0.6:
+        return 2.0                     # measured-fast: slight edge over unmeasured
+    if latency <= threshold:
+        return 0.0                     # measured within budget
+    over = (latency - threshold) / threshold
+    return -min(8.0 + over * 8.0, 25.0)  # measured-slow: capped demotion
+
+
+_MOONSHOT_KIMI_HINTS = ("kimi", "moonshot")
+MOONSHOT_KIMI_ABSENT_NOTE = (
+    "No verified Moonshot/Kimi free route found in current catalogues")
+
+
+def moonshot_kimi_free_ids(models) -> List[str]:
+    """Ids of free (non-paid) Kimi/Moonshot routes, e.g. OpenRouter moonshotai/*:free.
+
+    First-party Moonshot API models are credit-backed -> paid -> excluded here, so
+    they never count as a free route (and stay out under --free-only)."""
+    out = []
+    for m in models:
+        raw = ("%s %s" % (_model_value(m, "id"), _model_value(m, "upstream_id"))).lower()
+        if any(h in raw for h in _MOONSHOT_KIMI_HINTS) and not _is_paid_route(m):
+            out.append(_model_value(m, "id"))
+    return out
+
+
+def free_classification(m) -> str:
+    """User-facing cost class for API/UI output."""
+    if is_router_fallback(m):
+        return "router fallback / degraded mode"
+    provider = _model_value(m, "provider").lower()
+    if provider in _PAID_DIRECT_PROVIDERS:
+        return "frontier/paid"
+    kind = _model_value(m, "free_kind").lower()
+    if kind == "zero":
+        return "openrouter :free" if provider == "openrouter" else "free"
+    if kind == "free_api":
+        return "free-tier / quota-limited"
+    if kind in ("local", "open", "no_cost"):
+        return "open/free weights"
+    if kind in ("credits", "paid"):
+        return "paid"
+    if kind == "frontier":
+        return "frontier/paid"
+    return "unknown-cost"
 
 
 def _base_score(model_id: str) -> int:
@@ -227,10 +369,12 @@ class ModelRegistry:
         catalogue = client.list_models()
         free: List[ModelInfo] = []
         for m in catalogue:
+            free_kind = _catalogue_free_kind(m)
             if not _is_free(m):
                 continue
-            if self.s.free_only and m.get("free_kind", "zero") == "credits":
-                continue  # skip credit-billed (paid) models in free-only mode
+            if self.s.free_only and free_kind not in (
+                    "zero", "free_api", "local", "open", "no_cost"):
+                continue  # strict free mode: skip credit/unknown/paid models
             mid = m.get("id", "")
             if not mid:
                 continue
@@ -246,7 +390,7 @@ class ModelRegistry:
                 tags=_tags_for(upstream),
                 provider=provider,
                 upstream_id=upstream,
-                free_kind=m.get("free_kind", "zero"),
+                free_kind=free_kind,
             ))
         if not free:
             raise RuntimeError(
@@ -280,14 +424,7 @@ class ModelRegistry:
             sc += 8.0
         elif role != ROLE_GENERAL and ROLE_GENERAL in m.tags:
             sc += 2.0
-        if m.free_kind == "zero":
-            sc += 2.0
-        elif m.free_kind == "free_api":
-            sc += 1.0
-        elif m.free_kind == "local":
-            sc += 1.0
-        elif m.free_kind == "credits":
-            sc -= 1.0  # mild; reliability is handled by per-call vendor failover
+        sc += free_tier_preference_bonus(m)
         if self.s.dream_team and _is_paid_route(m):
             sc -= DREAM_TEAM_PAID_PENALTY  # free routes drive; paid is the fallback
         h = self._health.get(m.id)
@@ -301,6 +438,21 @@ class ModelRegistry:
                 if ts:
                     sc += min(ts / 50.0, 6.0)  # --fast: reward high tok/s (up to +6)
         return sc
+
+    def measured_latency(self, model_id: str) -> float:
+        """Learned response latency (s), 0 if the leaderboard has no measurement."""
+        return self.leaderboard.latency(model_id) if self.leaderboard is not None else 0.0
+
+    def score_primary(self, m: ModelInfo, role: str) -> float:
+        """Latency-aware score for PRIMARY worker roles (planner/coder/critic/…).
+
+        Advisor/fallback/deep-review selection uses plain score() instead, so a
+        strong-but-slow model stays usable there while being demoted from primary
+        worker roles when a faster suitable alternative exists.
+        """
+        return self.score(m, role) + latency_score_delta(
+            self.measured_latency(m.id),
+            getattr(self.s, "max_primary_latency", 30.0))
 
     def available(self, model_id: str) -> bool:
         h = self._health.get(model_id)
@@ -336,18 +488,26 @@ class ModelRegistry:
         """
         ex = set(exclude)
         exv = set(exclude_vendors)
+        allow_paid = bool(getattr(self.s, "allow_paid_workers", False))
         candidates = [m for m in self._models if m.id not in ex and self.available(m.id)]
+        if not allow_paid:
+            candidates = [m for m in candidates if not _is_paid_route(m)]
         if exv:
             filtered = [m for m in candidates if m.vendor not in exv]
             if filtered:  # only honour the vendor exclusion while options remain
                 candidates = filtered
         if not candidates:  # last resort: everything is cooling down
-            candidates = [m for m in self._models if m.id not in ex] or self._models[:]
+            candidates = [m for m in self._models if m.id not in ex
+                          and (allow_paid or not _is_paid_route(m))]
+            if not candidates:
+                return []
 
         tagged = [m for m in candidates if role in m.tags]
         general = [m for m in candidates if ROLE_GENERAL in m.tags]
         pool = tagged or general or candidates
-        pool = sorted(pool, key=lambda m: self.score(m, role), reverse=True)
+        # Primary worker selection is latency-aware: a measured-slow model is
+        # demoted when a faster suitable alternative exists.
+        pool = sorted(pool, key=lambda m: self.score_primary(m, role), reverse=True)
         return _diversify(pool, max(1, n))
 
     def select_advisor(self, exclude: Sequence[str] = (),

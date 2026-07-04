@@ -125,7 +125,7 @@ class Settings:
     provider_api_keys: Dict[str, str] = field(default_factory=dict)
     enabled_providers: str = ""       # comma-separated, empty means all keyed providers
     provider_model_limit: int = 160   # per provider; keeps huge catalogues manageable
-    free_only: bool = False           # only zero-price / free-API-tier models (no paid credits)
+    free_only: bool = False           # strict zero-price / free-API-tier catalogue filtering
     dream_team: bool = False          # focus GPT/Claude/Gemini/Kimi; free routes first, paid fallback
 
     # --- networking / safety rails ---
@@ -148,6 +148,9 @@ class Settings:
     temperature: float = 0.4
     max_tokens: int = 2048
     prefer_fast: bool = False         # --fast: bias routing toward high tok/s models
+    # Primary worker roles (planner/coder/critic/…) demote models whose *measured*
+    # latency exceeds this; slow models stay usable for fallback/advisor/deep-review.
+    max_primary_latency: float = 30.0
 
     # --- agent (interactive tool-use) mode ---
     agent_role: str = "reasoning"     # driver role for the agent loop
@@ -170,6 +173,13 @@ class Settings:
     advisor_mode: str = "default-free"
     advisor_model: str = ""           # optional preferred advisor id (substring)
     max_advisor_consults: int = 2     # per run; keeps escalation cheap
+
+    # --- autonomous free-model team ---
+    auto_free_team: bool = True       # dynamically build the free worker team
+    team_size: int = 10               # default Top-10 collaboration team
+    refresh_model_team: bool = False  # run lightweight probes before ranking
+    model_team_refresh_seconds: int = 900  # rebuild exposed team payloads periodically
+    allow_paid_workers: bool = False  # internal safety rail: workers never go paid silently
 
     # --- godmode fanout mode ---
     godmode_width: int = 4            # diverse models to ask in parallel

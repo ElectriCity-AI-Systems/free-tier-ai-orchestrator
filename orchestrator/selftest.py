@@ -321,10 +321,11 @@ def _check_multi_provider_registry():
     reg = ModelRegistry(Settings(api_key="x"))
     reg.load(MultiProviderFakeClient())
     picks = reg.select("reasoning", n=3)
-    assert len({m.provider for m in picks}) >= 2, [m.id for m in picks]
-    assert any(m.provider == "gemini" for m in picks), [m.id for m in picks]
+    assert picks and all(m.provider == "gemini" for m in picks), [m.id for m in picks]
     coders = reg.select("coder", n=1)
-    assert coders and "qwen" in coders[0].upstream_id.lower(), coders
+    assert coders and coders[0].provider == "gemini", coders
+    assert all(m.free_kind != "credits" for m in reg.select("general", n=10)), \
+        "credit-backed routes must not be selected as workers by default"
 
 
 def _check_openrouter_catalogue_filter():
@@ -622,6 +623,8 @@ def _check_free_only():
          "free_kind": "free_api", "context_length": 1000000},
         {"id": "openai:gpt-5.5", "provider": "openai", "upstream_id": "gpt-5.5",
          "free_tier": True, "free_kind": "credits", "context_length": 0},
+        {"id": "mystery/no-price", "provider": "openrouter",
+         "upstream_id": "mystery/no-price", "context_length": 8000},
     ]
 
     class _Cat:
@@ -633,9 +636,179 @@ def _check_free_only():
     kinds = {m.free_kind for m in reg.models}
     assert "credits" not in kinds, [m.id for m in reg.models]
     assert "zero" in kinds and "free_api" in kinds, kinds
+    assert all("mystery/no-price" != m.id for m in reg.models), \
+        "unknown-cost model must be excluded in free-only mode"
     reg2 = ModelRegistry(Settings(api_key="x", free_only=False))
     reg2.load(_Cat())
-    assert any(m.free_kind == "credits" for m in reg2.models), "paid kept by default"
+    assert any(m.free_kind == "credits" for m in reg2.models), "paid routes kept only for explicit advisor opt-in"
+    assert all("mystery/no-price" != m.id for m in reg2.models), \
+        "unknown-cost model must not be treated as free"
+    assert all(m.free_kind != "credits" for m in reg2.select("general", n=10)), \
+        "default worker routing must not silently use paid/credit routes"
+
+
+def _check_free_candidate_discovery():
+    """Free-candidate reporting excludes paid/unknown routes and ranks roles sanely."""
+    from .registry import (ROLE_CODER, _is_paid_route, free_classification,
+                           free_classification_tier, _base_score)
+    from .team import _role_score, build_team, format_free_candidates
+
+    class _CandidateClient(FakeClient):
+        def list_models(self):
+            return [
+                {"id": canonical_model_id("openai", "gpt-5.5"), "provider": "openai",
+                 "upstream_id": "gpt-5.5", "name": "GPT-5.5", "context_length": 400000,
+                 "free_tier": True, "free_kind": "credits"},
+                {"id": canonical_model_id("anthropic", "claude-sonnet-4-6"),
+                 "provider": "anthropic", "upstream_id": "claude-sonnet-4-6",
+                 "name": "Claude Sonnet", "context_length": 200000,
+                 "free_tier": True, "free_kind": "credits"},
+                {"id": canonical_model_id("moonshot", "kimi-k2.7-code"),
+                 "provider": "moonshot", "upstream_id": "kimi-k2.7-code",
+                 "name": "Kimi first-party", "context_length": 128000,
+                 "free_tier": True, "free_kind": "credits"},
+                {"id": canonical_model_id("gemini", "models/gemini-2.5-flash"),
+                 "provider": "gemini", "upstream_id": "models/gemini-2.5-flash",
+                 "name": "Gemini 2.5 Flash", "context_length": 1000000,
+                 "free_tier": True, "free_kind": "free_api"},
+                {"id": canonical_model_id("gemini", "models/gemini-2.5-flash-lite"),
+                 "provider": "gemini", "upstream_id": "models/gemini-2.5-flash-lite",
+                 "name": "Gemini 2.5 Flash Lite", "context_length": 1000000,
+                 "free_tier": True, "free_kind": "free_api"},
+                {"id": canonical_model_id("gemini", "models/gemini-3.0-flash-preview"),
+                 "provider": "gemini", "upstream_id": "models/gemini-3.0-flash-preview",
+                 "name": "Gemini newer Flash", "context_length": 1000000,
+                 "free_tier": True, "free_kind": "free_api"},
+                {"id": "moonshotai/kimi-k2.6:free", "provider": "openrouter",
+                 "upstream_id": "moonshotai/kimi-k2.6:free", "name": "Kimi K2.6",
+                 "context_length": 131072, "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+                {"id": "moonshotai/kimi-k2.7-code:free", "provider": "openrouter",
+                 "upstream_id": "moonshotai/kimi-k2.7-code:free", "name": "Kimi K2.7 Code",
+                 "context_length": 131072, "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+                {"id": "z-ai/glm-4.5-air:free", "provider": "openrouter",
+                 "upstream_id": "z-ai/glm-4.5-air:free", "name": "GLM free",
+                 "context_length": 131072, "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+                {"id": "qwen/qwen3-coder:free", "provider": "openrouter",
+                 "upstream_id": "qwen/qwen3-coder:free", "name": "Qwen Coder",
+                 "context_length": 131072, "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+                {"id": "plain/general-chat:free", "provider": "openrouter",
+                 "upstream_id": "plain/general-chat:free", "name": "General",
+                 "context_length": 8000, "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+                {"id": "mystery/no-price", "provider": "openrouter",
+                 "upstream_id": "mystery/no-price", "name": "Unknown",
+                 "context_length": 8000},
+                {"id": canonical_model_id("together", "mystery-no-price"),
+                 "provider": "together", "upstream_id": "mystery-no-price",
+                 "name": "Commercial unknown", "context_length": 8000},
+            ]
+
+    settings = Settings(api_key="x", min_request_interval=0.0)
+    reg = ModelRegistry(settings)
+    reg.load(_CandidateClient())
+    by_id = {m.id: m for m in reg.models}
+
+    assert _is_paid_route(by_id[canonical_model_id("openai", "gpt-5.5")])
+    assert free_classification(by_id[canonical_model_id("openai", "gpt-5.5")]) == \
+        "frontier/paid"
+    assert _is_paid_route(by_id[canonical_model_id("anthropic", "claude-sonnet-4-6")])
+    assert free_classification(by_id[canonical_model_id("anthropic", "claude-sonnet-4-6")]) == \
+        "frontier/paid"
+    assert _is_paid_route(by_id[canonical_model_id("moonshot", "kimi-k2.7-code")])
+    assert free_classification(by_id[canonical_model_id("moonshot", "kimi-k2.7-code")]) == \
+        "paid"
+    assert "mystery/no-price" not in by_id, "unknown-cost route must not load as free"
+
+    gemini = by_id[canonical_model_id("gemini", "models/gemini-2.5-flash")]
+    assert not _is_paid_route(gemini), gemini
+    assert free_classification(gemini) == "free-tier / quota-limited", gemini
+    assert free_classification_tier(gemini) == 1, gemini
+    assert _base_score("google/gemini-3.0-flash-preview") >= 82
+
+    kimi = by_id["moonshotai/kimi-k2.7-code:free"]
+    assert not _is_paid_route(kimi), kimi
+    assert free_classification(kimi) == "openrouter :free", kimi
+    assert free_classification_tier(kimi) == 3, kimi
+    assert ROLE_CODER in kimi.tags, kimi.tags
+
+    coder = by_id["qwen/qwen3-coder:free"]
+    general = by_id["plain/general-chat:free"]
+    for label in ("Code Worker", "Refactor Worker", "Test Worker", "Firefox/UI Worker"):
+        assert _role_score(reg, coder, ROLE_CODER, label) > \
+            _role_score(reg, general, ROLE_CODER, label), label
+
+    report = format_free_candidates(reg, settings, explain=True, size=10)
+    assert "moonshotai/kimi-k2.6:free" in report, report
+    assert "moonshotai/kimi-k2.7-code:free" in report, report
+    assert "gemini:models/gemini-2.5-flash" in report, report
+    assert "Tier 1 paid-provider free-tier / quota-limited" in report, report
+    assert "Tier 3 OpenRouter :free" in report, report
+    assert "paid-provider free-tier preferred first, then verified free routes" in report, report
+    assert "free-tier / quota-limited" in report, report
+    assert "openrouter :free" in report, report
+    assert "role scores:" in report, report
+    assert "openai:gpt-5.5" not in report, report
+    assert "anthropic:claude-sonnet-4-6" not in report, report
+    assert "moonshot:kimi-k2.7-code" not in report, report
+    assert "together:mystery-no-price" not in report, report
+
+    strict = ModelRegistry(Settings(api_key="x", free_only=True))
+    strict.load(_CandidateClient())
+    strict_ids = {m.id for m in strict.models}
+    assert canonical_model_id("openai", "gpt-5.5") not in strict_ids
+    assert canonical_model_id("anthropic", "claude-sonnet-4-6") not in strict_ids
+    assert canonical_model_id("moonshot", "kimi-k2.7-code") not in strict_ids
+    assert "mystery/no-price" not in strict_ids
+    assert canonical_model_id("together", "mystery-no-price") not in strict_ids
+
+    class _TierClient(FakeClient):
+        def list_models(self):
+            return [
+                {"id": canonical_model_id("gemini", "models/gemini-2.5-flash"),
+                 "provider": "gemini", "upstream_id": "models/gemini-2.5-flash",
+                 "name": "Gemini Flash", "context_length": 32000,
+                 "free_tier": True, "free_kind": "free_api"},
+                {"id": canonical_model_id("gemini", "neutral/equal-chat"),
+                 "provider": "gemini", "upstream_id": "neutral/equal-chat",
+                 "name": "Equal Gemini", "context_length": 32000,
+                 "free_tier": True, "free_kind": "free_api"},
+                {"id": "neutral/equal-chat:free", "provider": "openrouter",
+                 "upstream_id": "neutral/equal-chat:free", "name": "Equal OR",
+                 "context_length": 32000,
+                 "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+                {"id": "qwen/qwen3-coder:free", "provider": "openrouter",
+                 "upstream_id": "qwen/qwen3-coder:free", "name": "Qwen Coder",
+                 "context_length": 32000,
+                 "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+            ]
+
+    tier_reg = ModelRegistry(Settings(api_key="x", min_request_interval=0.0))
+    tier_reg.load(_TierClient())
+    tier_by_id = {m.id: m for m in tier_reg.models}
+    gem_equal = tier_by_id[canonical_model_id("gemini", "neutral/equal-chat")]
+    or_equal = tier_by_id["neutral/equal-chat:free"]
+    assert tier_reg.score(gem_equal, "general") > tier_reg.score(or_equal, "general"), \
+        (tier_reg.score(gem_equal, "general"), tier_reg.score(or_equal, "general"))
+    tier_team = build_team(tier_reg, Settings(api_key="x"), size=2)
+    assert tier_team.members[0].model == canonical_model_id("gemini", "models/gemini-2.5-flash"), \
+        tier_team.payload()
+    code_member = [m for m in tier_team.members if m.role == "Code Worker"][0]
+    assert code_member.model == "qwen/qwen3-coder:free", tier_team.payload()
+    assert code_member.classification_tier == 3, tier_team.payload()
+
+
+def _check_cli_candidate_flags():
+    from .cli import _build_parser
+    args = _build_parser().parse_args([
+        "--show-free-candidates", "--explain-model-selection"])
+    assert args.show_free_candidates is True
+    assert args.explain_model_selection is True
 
 
 def _check_web_events():
@@ -673,6 +846,7 @@ def _check_web_events():
 
 def _check_web_server():
     import urllib.request
+    import urllib.error
     from .web import build_app, serve
     settings = Settings(api_key="x", min_request_interval=0.0)
     reg = ModelRegistry(settings)
@@ -691,8 +865,155 @@ def _check_web_server():
         data = json.loads(urllib.request.urlopen(base + "/api/models", timeout=5).read())
         assert data["count"] >= 1, data
         assert "providers" in data and "routing" in data, data
+        team = json.loads(urllib.request.urlopen(base + "/api/model-team", timeout=5).read())
+        assert "members" in team and "selected_models" in team, team
+        assert team["members"], team
+        assert "selection_policy" in team and "classification_tiers" in team, team
+        assert all("classification_tier" in m and "free_classification" in m
+                   for m in team["members"]), team
+        req = urllib.request.Request(
+            base + "/api/models",
+            headers={"Origin": "moz-extension://test-extension"},
+        )
+        resp = urllib.request.urlopen(req, timeout=5)
+        assert resp.headers.get("Access-Control-Allow-Origin") == \
+            "moz-extension://test-extension"
+        bad = urllib.request.Request(
+            base + "/api/auto",
+            data=b'{"on":true}',
+            headers={"Origin": "https://example.com",
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad, timeout=5)
+            assert False, "cross-site POST should be blocked"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403, exc.code
     finally:
         httpd.shutdown()
+
+
+def _check_model_team():
+    from .team import build_team, format_team
+
+    class _TeamClient(FakeClient):
+        def list_models(self):
+            rows = []
+            for i in range(12):
+                rows.append({
+                    "id": "vendor%d/free-model-%02d:free" % (i, i),
+                    "provider": "openrouter",
+                    "upstream_id": "vendor%d/free-model-%02d:free" % (i, i),
+                    "name": "Free %02d" % i,
+                    "context_length": 8000 + i,
+                    "pricing": {"prompt": "0", "completion": "0"},
+                    "free_tier": True,
+                    "free_kind": "zero",
+                })
+            rows.append({
+                "id": "openrouter:openrouter/free",
+                "provider": "openrouter",
+                "upstream_id": "openrouter/free",
+                "name": "OpenRouter router fallback",
+                "context_length": 128000,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "free_tier": True,
+                "free_kind": "zero",
+            })
+            rows.append({
+                "id": "safe/content-safety-coder:free",
+                "provider": "openrouter",
+                "upstream_id": "safe/content-safety-coder:free",
+                "name": "Content Safety Coder",
+                "context_length": 200000,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "free_tier": True,
+                "free_kind": "zero",
+            })
+            rows.append({
+                "id": canonical_model_id("openai", "gpt-5.5"),
+                "provider": "openai",
+                "upstream_id": "gpt-5.5",
+                "name": "Paid frontier",
+                "context_length": 400000,
+                "free_tier": True,
+                "free_kind": "credits",
+            })
+            return rows
+
+    settings = Settings(api_key="x", min_request_interval=0.0)
+    reg = ModelRegistry(settings)
+    reg.load(_TeamClient())
+    team = build_team(reg, settings, size=10)
+    payload = team.payload()
+    assert len(team.members) == 10, payload
+    assert not any(m.model.startswith("openai:") for m in team.members), payload
+    assert not any(m.model == "openrouter:openrouter/free" for m in team.members), \
+        "router alias should not be primary when 10 concrete free models exist"
+    forbidden_safety_roles = {"Code Worker", "Refactor Worker", "Test Worker",
+                              "Docs/README Worker", "Firefox/UI Worker"}
+    assert not any("safety" in m.model.lower() and m.role in forbidden_safety_roles
+                   for m in team.members), payload
+    assert all("fallback_order" in m for m in payload["members"]), payload
+    assert all("free_classification" in m and "reason" in m for m in payload["members"]), payload
+    assert payload["status"] == "ok", payload
+
+    small = ModelRegistry(settings)
+    small.load(FakeClient())
+    degraded = build_team(small, settings, size=10)
+    assert degraded.degraded and degraded.healthy_free < 10, degraded.payload()
+
+    class _DegradedAliasClient(FakeClient):
+        def list_models(self):
+            rows = []
+            for i in range(9):
+                rows.append({
+                    "id": "vendor%d/free-model-%02d:free" % (i, i),
+                    "provider": "openrouter",
+                    "upstream_id": "vendor%d/free-model-%02d:free" % (i, i),
+                    "name": "Free %02d" % i,
+                    "context_length": 8000 + i,
+                    "pricing": {"prompt": "0", "completion": "0"},
+                    "free_tier": True,
+                    "free_kind": "zero",
+                })
+            rows.append({
+                "id": "openrouter:openrouter/free",
+                "provider": "openrouter",
+                "upstream_id": "openrouter/free",
+                "name": "OpenRouter router fallback",
+                "context_length": 128000,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "free_tier": True,
+                "free_kind": "zero",
+            })
+            return rows
+
+    alias_reg = ModelRegistry(settings)
+    alias_reg.load(_DegradedAliasClient())
+    alias_team = build_team(alias_reg, settings, size=10)
+    alias_payload = alias_team.payload()
+    alias_rows = [m for m in alias_payload["members"]
+                  if m["model"] == "openrouter:openrouter/free"]
+    assert alias_team.degraded and alias_rows, alias_payload
+    assert "router fallback / degraded mode" in alias_rows[0]["reason"], alias_payload
+    assert alias_rows[0]["warning"] == "router fallback / degraded mode", alias_payload
+    assert alias_rows[0]["classification_tier"] == 5, alias_payload
+    assert alias_rows[0]["free_classification"] == "router fallback / degraded mode", \
+        alias_payload
+
+    strict = Settings(api_key="x", min_request_interval=0.0, free_only=True,
+                      advisor_mode="opt-in-frontier")
+    strict_reg = ModelRegistry(strict)
+    strict_reg.load(_TeamClient())
+    strict_team = build_team(strict_reg, strict, size=10)
+    strict_payload = strict_team.payload()
+    assert strict_payload["advisor_mode"] == "free-only", strict_payload
+    assert strict_payload["raw_advisor_mode"] == "opt-in-frontier", strict_payload
+    assert strict_payload["free_only_active"] is True, strict_payload
+    assert "blocked" in strict_payload["advisor_policy_note"], strict_payload
+    assert "advisor: free-only" in format_team(strict_team), format_team(strict_team)
 
 
 def _check_pro_licenses():
@@ -823,11 +1144,11 @@ def _check_provider_failover():
     router = ModelRouter(settings, client, reg)
     text, model = router.call("reasoning", [
         {"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}])
-    # The broken fireworks model is top-ranked and tried first; the router must
-    # still recover by routing to the working OpenRouter model.
+    # Credit-backed Fireworks is not an automatic worker route anymore; the
+    # router should go directly to the verified zero-price OpenRouter model.
     assert not model.startswith("fireworks:"), model
     assert text.startswith("ok from"), text
-    assert client.request_count == 2, client.request_count
+    assert client.request_count == 1, client.request_count
 
 
 def _check_response_cache():
@@ -969,17 +1290,27 @@ def _check_model_alias_recognition():
     expect = {
         "zai-org/GLM-5.2": 92,
         "accounts/fireworks/models/glm-5p2": 92,
+        "z-ai/glm-4.5-air:free": 85,
+        "qwen/qwen-coder-plus:free": 89,
+        "qwen/qwen3-coder:free": 91,
+        "moonshotai/kimi-k2.6:free": 90,
+        "moonshotai/kimi-k2.7-code:free": 91,
         "moonshotai/Kimi-K2.7-Code": 91,
         "kimi-k2.7-preview": 91,
         "MiniMaxAI/MiniMax-M3": 90,
         "Qwen/Qwen3.7-Plus": 92,
         "accounts/fireworks/models/qwen3p7-plus": 92,
+        "google/gemini-2.5-flash": 88,
+        "google/gemini-2.5-flash-lite": 87,
+        "google/gemini-3.0-flash-preview": 82,
     }
     for mid, score in expect.items():
         got = _base_score(mid)
         assert got == score, "%s -> %d != %d" % (mid, got, score)
         tags = _tags_for(mid)
-        assert ROLE_CODER in tags and ROLE_REASONING in tags, (mid, sorted(tags))
+        assert ROLE_REASONING in tags, (mid, sorted(tags))
+        if mid != "google/gemini-3.0-flash-preview":
+            assert ROLE_CODER in tags, (mid, sorted(tags))
     # Generic family is still recognised, and ranks below the specialised alias.
     assert _base_score("glm-5-air") == 88 < _base_score("glm-5.2")
     assert _base_score("kimi-k2-0905-preview") == 89 < _base_score("kimi-k2.7")
@@ -1120,6 +1451,116 @@ def _check_evals_and_batch():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _check_latency_aware_selection():
+    """Measured-slow free models are demoted from PRIMARY worker roles when a
+    faster suitable alternative exists, yet stay usable (and marked) for
+    fallback/advisor; unmeasured latency never beats measured-healthy."""
+    import os
+    import tempfile
+    from .stats import Leaderboard
+    from .team import _role_score, _slow_status, _SLOW_TOLERANT_LABELS, build_team
+
+    class _LatClient(FakeClient):
+        def list_models(self):
+            rows = [
+                {"id": "va/coder:free", "provider": "openrouter", "upstream_id": "va/coder:free",
+                 "name": "Fast Coder", "context_length": 64000,
+                 "pricing": {"prompt": "0", "completion": "0"}, "free_tier": True, "free_kind": "zero"},
+                {"id": "vb/coder:free", "provider": "openrouter", "upstream_id": "vb/coder:free",
+                 "name": "Slow Coder", "context_length": 64000,
+                 "pricing": {"prompt": "0", "completion": "0"}, "free_tier": True, "free_kind": "zero"},
+            ]
+            for tag in ("vc", "vd", "ve", "vf"):  # extra fast coders/generals to fill primary slots
+                rows.append({"id": "%s/coder:free" % tag, "provider": "openrouter",
+                             "upstream_id": "%s/coder:free" % tag, "name": tag,
+                             "context_length": 32000, "pricing": {"prompt": "0", "completion": "0"},
+                             "free_tier": True, "free_kind": "zero"})
+            for tag in ("vg", "vh", "vi"):
+                rows.append({"id": "%s/general-chat:free" % tag, "provider": "openrouter",
+                             "upstream_id": "%s/general-chat:free" % tag, "name": tag,
+                             "context_length": 32000, "pricing": {"prompt": "0", "completion": "0"},
+                             "free_tier": True, "free_kind": "zero"})
+            return rows
+
+    settings = Settings(api_key="x", min_request_interval=0.0, max_primary_latency=30.0)
+    reg = ModelRegistry(settings)
+    reg.load(_LatClient())
+    lb = Leaderboard(os.path.join(tempfile.mkdtemp(prefix="ofo_lat_"), "lb.json"))
+    for _ in range(3):  # both reliable; only the latency differs (4s vs 120s)
+        lb.record("va/coder:free", ok=True, latency=4.0, tokens=200)
+        lb.record("vb/coder:free", ok=True, latency=120.0, tokens=200)
+    reg.leaderboard = lb
+    fast = next(m for m in reg.models if m.id == "va/coder:free")
+    slow = next(m for m in reg.models if m.id == "vb/coder:free")
+
+    # (a) primary coder scoring + selection demotes the measured-slow model.
+    assert reg.score_primary(fast, "coder") > reg.score_primary(slow, "coder")
+    assert reg.select("coder", n=1)[0].id == "va/coder:free", reg.select("coder", n=1)[0].id
+    assert _slow_status(reg, slow)[0] and not _slow_status(reg, fast)[0]
+    assert _role_score(reg, fast, "coder", "Code Worker") > \
+        _role_score(reg, slow, "coder", "Code Worker")
+    # unmeasured must NOT beat a measured-fast model (delta 0 vs +2).
+    unmeasured = next(m for m in reg.models if m.id == "vc/coder:free")
+    assert reg.score_primary(fast, "coder") > reg.score_primary(unmeasured, "coder")
+
+    # (c) the latency penalty is role-scoped: a slow-tolerant slot (Fallback/Advisor)
+    # scores the SAME slow model higher than a primary role does.
+    assert _role_score(reg, slow, "general", "Fallback Worker") > \
+        _role_score(reg, slow, "general", "Docs/README Worker")
+    assert reg.score(slow, "general") > reg.score_primary(slow, "general")
+
+    team = build_team(reg, settings, size=10)
+    code_worker = [m for m in team.members if m.role == "Code Worker"]
+    assert code_worker and code_worker[0].model != "vb/coder:free", team.payload()
+    for member in team.members:  # wherever the slow model lands, it is clearly marked
+        if member.model == "vb/coder:free":
+            low = member.warning.lower()
+            assert "slow" in low or "latency" in low, (member.role, member.warning)
+            if member.role not in _SLOW_TOLERANT_LABELS:
+                assert "role suitability" in low, member.warning
+
+
+def _check_moonshot_kimi_diagnostics():
+    """The Moonshot/Kimi absence note appears only when no free route exists;
+    an OpenRouter moonshotai/*:free route counts, first-party paid Kimi never does."""
+    from .registry import MOONSHOT_KIMI_ABSENT_NOTE, moonshot_kimi_free_ids
+    from .team import format_free_candidates
+
+    class _NoKimi(FakeClient):
+        def list_models(self):
+            return [{"id": "plain/general-chat:free", "provider": "openrouter",
+                     "upstream_id": "plain/general-chat:free", "name": "G",
+                     "context_length": 8000, "pricing": {"prompt": "0", "completion": "0"},
+                     "free_tier": True, "free_kind": "zero"}]
+
+    reg0 = ModelRegistry(Settings(api_key="x"))
+    reg0.load(_NoKimi())
+    assert moonshot_kimi_free_ids(reg0.models) == []
+    assert MOONSHOT_KIMI_ABSENT_NOTE in format_free_candidates(reg0, Settings(api_key="x"))
+
+    class _WithKimi(FakeClient):
+        def list_models(self):
+            return [
+                {"id": "plain/general-chat:free", "provider": "openrouter",
+                 "upstream_id": "plain/general-chat:free", "name": "G", "context_length": 8000,
+                 "pricing": {"prompt": "0", "completion": "0"}, "free_tier": True, "free_kind": "zero"},
+                {"id": "moonshotai/kimi-k2.7-code:free", "provider": "openrouter",
+                 "upstream_id": "moonshotai/kimi-k2.7-code:free", "name": "Kimi K2.7 Code",
+                 "context_length": 131072, "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+                {"id": canonical_model_id("moonshot", "kimi-k2.7-code"), "provider": "moonshot",
+                 "upstream_id": "kimi-k2.7-code", "name": "Kimi paid", "context_length": 128000,
+                 "free_tier": True, "free_kind": "credits"},
+            ]
+
+    reg1 = ModelRegistry(Settings(api_key="x"))
+    reg1.load(_WithKimi())
+    ids = moonshot_kimi_free_ids(reg1.models)
+    assert "moonshotai/kimi-k2.7-code:free" in ids, ids                     # (e) allowed
+    assert canonical_model_id("moonshot", "kimi-k2.7-code") not in ids      # paid never counts
+    assert MOONSHOT_KIMI_ABSENT_NOTE not in format_free_candidates(reg1, Settings(api_key="x"))
+
+
 def run_self_tests(ui) -> int:
     checks = [
         ("json extraction", _check_json_extraction),
@@ -1138,6 +1579,10 @@ def run_self_tests(ui) -> int:
         ("non-chat model filter", _check_non_chat_filter),
         ("temperature/param negotiation", _check_temperature_adaptation),
         ("--free-only excludes paid models", _check_free_only),
+        ("free candidate discovery/reporting", _check_free_candidate_discovery),
+        ("latency-aware primary team selection", _check_latency_aware_selection),
+        ("moonshot/kimi discovery diagnostics", _check_moonshot_kimi_diagnostics),
+        ("free candidate CLI flags", _check_cli_candidate_flags),
         ("lenient json (multiline content)", _check_lenient_json),
         ("action normalization", _check_normalize_action),
         ("response cache", _check_response_cache),
@@ -1150,6 +1595,7 @@ def run_self_tests(ui) -> int:
         ("consult_models default cap", _check_consult_default_cap),
         ("web ui events + approval", _check_web_events),
         ("web server (http/sse/api)", _check_web_server),
+        ("autonomous free model team", _check_model_team),
         ("pro supporter licenses", _check_pro_licenses),
         ("audio mastering tool", _check_audio_mastering_tool),
         ("file undo", _check_undo),

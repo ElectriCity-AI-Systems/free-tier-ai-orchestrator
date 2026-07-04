@@ -60,6 +60,11 @@ class Leaderboard:
         rec = self._data.get(model_id)
         return float(rec.get("ema_tok_s", 0.0)) if rec else 0.0
 
+    def latency(self, model_id: str) -> float:
+        """Learned response latency (seconds, EMA) for a model, 0 if unmeasured."""
+        rec = self._data.get(model_id)
+        return float(rec.get("ema_latency", 0.0)) if rec else 0.0
+
     def bias(self, model_id: str) -> float:
         """Small score nudge in roughly [-4, +6] from win-rate and speed."""
         rec = self._data.get(model_id)
