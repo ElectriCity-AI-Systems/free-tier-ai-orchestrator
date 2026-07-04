@@ -103,6 +103,10 @@ _INLINE_ARGS = (
     "prompt", "question", "task", "role", "max_models",
     "output", "profile", "target_lufs", "true_peak", "lra",
     "sample_rate", "bit_depth", "channels",
+    "url", "selector", "value", "code", "tabId", "what", "timeout_ms", "newtab",
+    "query", "q", "engine", "limit", "urls", "start_url", "max_pages", "depth",
+    "same_domain", "selectors", "max_chars", "delay_ms", "active_first",
+    "activate",
 )
 
 
@@ -362,6 +366,42 @@ def parse_final(text: str) -> Tuple[int, bool, str]:
         complete = score >= 90
     missing = str(obj.get("missing") or "").strip()
     return score, bool(complete), missing
+
+
+def advisor_messages(goal: str, task: "SubTask", best_attempt: str = "",
+                     feedback: Optional[str] = None) -> List[dict]:
+    """Ask a stronger advisor to deliver the definitive solution for a stalled subtask."""
+    system = (
+        "You are a senior staff engineer acting as ADVISOR to a team of smaller "
+        "models that got stuck on a subtask. Read the subtask, the best attempt so "
+        "far and the reviewer feedback, then deliver the DEFINITIVE, corrected and "
+        "complete solution for THIS subtask. If you write code, make it runnable. "
+        "Output only the final solution — no meta commentary."
+    )
+    parts = ["OVERALL GOAL:\n" + goal,
+             "SUBTASK:\n" + task.description,
+             "ACCEPTANCE CRITERIA:\n" + task.acceptance,
+             "BEST ATTEMPT SO FAR:\n" + (best_attempt or "(none)")]
+    if feedback:
+        parts.append("REVIEWER FEEDBACK:\n" + feedback)
+    parts.append("Deliver the corrected, complete solution now.")
+    return [{"role": "system", "content": system},
+            {"role": "user", "content": "\n\n".join(parts)}]
+
+
+def advisor_review_messages(goal: str, work: str, gap: str) -> List[dict]:
+    """Ask an advisor for short, high-leverage next steps when the agent is stuck."""
+    system = (
+        "You are a senior staff engineer ADVISOR. An autonomous agent is stuck or "
+        "its work was judged incomplete. Give SHORT, concrete, high-leverage "
+        "guidance (a few bullet points) on exactly what to do next to satisfy the "
+        "goal. Do not write the whole solution — give the decisive next steps."
+    )
+    user = ("GOAL:\n%s\n\nWORK / STATE SO FAR:\n%s\n\nGAP OR PROBLEM:\n%s\n\n"
+            "Give the decisive next steps now."
+            % (goal, work or "(none)", gap or "(unspecified)"))
+    return [{"role": "system", "content": system},
+            {"role": "user", "content": user}]
 
 
 def refine_messages(goal: str, deliverable: str, feedback: str) -> List[dict]:

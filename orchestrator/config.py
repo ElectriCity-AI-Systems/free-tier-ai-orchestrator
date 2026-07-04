@@ -159,6 +159,18 @@ class Settings:
     bash_timeout: float = 60.0        # per-command timeout (seconds)
     max_tool_output: int = 4000       # cap on tool observation size (chars)
 
+    # --- worker-advisor escalation ---
+    # Workers are the free/open pool; a stronger "advisor" is consulted ONLY on
+    # escalation (stall / critic-fail / verifier-incomplete). advisor_mode:
+    #   default-free    -> advisor is the strongest FREE/open model (never paid)
+    #   free-only       -> advisor strictly free; identical guarantee, explicit
+    #   opt-in-frontier -> advisor MAY use a paid frontier model, but ONLY when a
+    #                      key exists and --free-only is off (never silent)
+    advisor_escalation: bool = True
+    advisor_mode: str = "default-free"
+    advisor_model: str = ""           # optional preferred advisor id (substring)
+    max_advisor_consults: int = 2     # per run; keeps escalation cheap
+
     # --- godmode fanout mode ---
     godmode_width: int = 4            # diverse models to ask in parallel
     godmode_synthesize: bool = True   # merge the panel answers by default

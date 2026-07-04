@@ -924,7 +924,9 @@ def _check_anti_stall():
                            "args": {"path": "a.txt"}})
         settings = Settings(api_key="x", min_request_interval=0.0,
                             verify_finish=False, max_steps=12)
-        client = _ScriptedClient([read] * 10)
+        # Plenty of repeats so the loop GUARD (not a queue running dry) is what
+        # stops the run — even after the one advisor rescue on the first stall.
+        client = _ScriptedClient([read] * 40)
         reg = ModelRegistry(settings)
         reg.load(client)
         router = ModelRouter(settings, client, reg)
@@ -1015,6 +1017,64 @@ def _check_call_telemetry():
     assert p_est == 10 and c_est == 10, (p_est, c_est)
 
 
+def _check_advisor_policy():
+    """Advisor escalation is free by default and NEVER silently uses a paid model."""
+    from .router import ModelRouter
+    from .registry import _is_paid_route
+
+    class _AdvClient(FakeClient):
+        def list_models(self):
+            return [
+                {"id": "openrouter/free-reasoner:free", "provider": "openrouter",
+                 "upstream_id": "openrouter/free-reasoner:free", "name": "Free R1",
+                 "context_length": 64000, "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+                {"id": canonical_model_id("openai", "gpt-5.5"), "provider": "openai",
+                 "upstream_id": "gpt-5.5", "name": "GPT-5.5", "context_length": 400000,
+                 "free_tier": True, "free_kind": "credits"},
+            ]
+
+    reg = ModelRegistry(Settings(api_key="x"))
+    reg.load(_AdvClient())
+    # default-free / free-only: advisor MUST be the free model even though the
+    # paid GPT-5.5 scores higher.
+    adv = reg.select_advisor(allow_paid=False)
+    assert adv is not None and not _is_paid_route(adv), adv and adv.id
+    # opt-in-frontier: the strongest (paid) model becomes eligible.
+    adv2 = reg.select_advisor(allow_paid=True)
+    assert adv2 is not None and _is_paid_route(adv2), adv2 and adv2.id
+
+    # router.advise honours advisor_mode: default-free never calls the paid model.
+    r1 = ModelRouter(Settings(api_key="x", advisor_mode="default-free"), _AdvClient(), reg)
+    t1, m1 = r1.advise([{"role": "system", "content": "x"}, {"role": "user", "content": "hi"}])
+    assert t1 and not m1.startswith("openai:"), m1
+    assert r1.advisor_consults == 1
+
+    # free_only overrides opt-in-frontier: still no paid advisor (never silent).
+    r2 = ModelRouter(Settings(api_key="x", advisor_mode="opt-in-frontier", free_only=True),
+                     _AdvClient(), reg)
+    t2, m2 = r2.advise([{"role": "system", "content": "x"}, {"role": "user", "content": "hi"}])
+    assert t2 and not m2.startswith("openai:"), m2
+
+    # opt-in-frontier (no free_only): the paid advisor is allowed *explicitly*.
+    r3 = ModelRouter(Settings(api_key="x", advisor_mode="opt-in-frontier"), _AdvClient(), reg)
+    t3, m3 = r3.advise([{"role": "system", "content": "x"}, {"role": "user", "content": "hi"}])
+    assert t3 and m3.startswith("openai:"), m3
+
+    # If ONLY paid models exist and paid isn't allowed, escalation is skipped
+    # (None) instead of silently using a paid model.
+    class _PaidOnly(FakeClient):
+        def list_models(self):
+            return [{"id": canonical_model_id("anthropic", "claude-opus-4-8"),
+                     "provider": "anthropic", "upstream_id": "claude-opus-4-8",
+                     "name": "Opus", "context_length": 200000,
+                     "free_tier": True, "free_kind": "credits"}]
+
+    regp = ModelRegistry(Settings(api_key="x"))
+    regp.load(_PaidOnly())
+    assert regp.select_advisor(allow_paid=False) is None
+
+
 def run_self_tests(ui) -> int:
     checks = [
         ("json extraction", _check_json_extraction),
@@ -1051,6 +1111,7 @@ def run_self_tests(ui) -> int:
         ("anti-stall loop guard", _check_anti_stall),
         ("model leaderboard persistence", _check_leaderboard),
         ("call telemetry (tokens/tok-s/savings)", _check_call_telemetry),
+        ("advisor policy (free-first, no silent paid)", _check_advisor_policy),
         ("agent loop (fake client)", _check_agent_loop),
         ("full pipeline (fake client)", _check_full_pipeline),
     ]

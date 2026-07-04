@@ -36,6 +36,7 @@ class Orchestrator:
         self.router = ModelRouter(settings, client, registry)
         self.models_used = self.router.models_used  # shared list reference
         self._t0 = 0.0
+        self._advisor_consults = 0
 
     # Thin delegators to the shared router (model auto-select + rotation).
     def _call_role(self, role: str, messages: List[dict],
@@ -132,10 +133,44 @@ class Orchestrator:
                 return text
             feedback = fb or "Improve correctness and fully meet the acceptance criteria."
 
+        # Worker -> advisor escalation: the free workers stalled below the bar, so
+        # consult ONE stronger advisor (free by default; paid only in explicit
+        # opt-in-frontier mode). Budget-capped to keep it cheap.
+        if (self.s.advisor_escalation and best_score < self.s.acceptance_threshold
+                and self._advisor_consults < self.s.max_advisor_consults):
+            advised = self._advise_task(goal, task, best_text, feedback)
+            if advised is not None:
+                text, model, score = advised
+                if score > best_score:
+                    best_text, best_score, best_model = text, model, score
+                if best_score >= self.s.acceptance_threshold:
+                    task.status = STATUS_DONE
+                    task.result, task.model_used, task.score = best_text, best_model, best_score
+                    self.ui.task_done(task, best_score)
+                    return best_text
+
         task.status = STATUS_PARTIAL
         task.result, task.model_used, task.score = best_text, best_model, max(best_score, 0)
         self.ui.task_partial(task, best_score)
         return best_text
+
+    def _advise_task(self, goal: str, task: SubTask, best_text: str,
+                     feedback: Optional[str]):
+        """Escalate a stalled subtask to the advisor. Returns (text, model, score) or None."""
+        try:
+            text, model = self.router.advise(
+                agents.advisor_messages(goal, task, best_text, feedback),
+                temperature=0.2, max_tokens=self.s.max_tokens)
+        except (AuthError, BudgetExceeded):
+            raise
+        except OpenRouterError:
+            return None
+        if not text:
+            return None  # no advisor available (e.g. no free model) -> skip, never paid
+        self._advisor_consults += 1
+        self.ui.advisor(task.id, model)
+        score, _passed, _fb = self._critique(task, text)
+        return text, "advisor:" + model, score
 
     def _ensemble(self, goal: str, task: SubTask, dep_context: str) -> Tuple[str, str]:
         """Race several diverse models, then have a judge merge the best answer."""
@@ -268,4 +303,5 @@ class Orchestrator:
             "models_used": list(self.models_used),
             "tokens_out": self.router.tokens_out,
             "saved_usd": self.router.saved_usd,
+            "advisor_consults": self._advisor_consults,
         }

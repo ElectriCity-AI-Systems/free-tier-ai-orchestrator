@@ -18,6 +18,10 @@ from .config import PROVIDER_ORDER, Settings
 ROLE_GENERAL = "general"
 ROLE_CODER = "coder"
 ROLE_REASONING = "reasoning"
+# Not a per-model capability tag: the advisor is *selected* (best available model
+# under the free/paid policy) via ModelRegistry.select_advisor(), so escalation
+# gets a genuinely stronger second opinion than the workers.
+ROLE_ADVISOR = "advisor"
 
 # Curated quality priors, matched as substrings against the model id.
 # (substring, base_score 0-100, capability tags)
@@ -345,3 +349,32 @@ class ModelRegistry:
         pool = tagged or general or candidates
         pool = sorted(pool, key=lambda m: self.score(m, role), reverse=True)
         return _diversify(pool, max(1, n))
+
+    def select_advisor(self, exclude: Sequence[str] = (),
+                       allow_paid: bool = False):
+        """Pick the single strongest model to act as the escalation advisor.
+
+        Free-first and safe by construction: when `allow_paid` is False any
+        paid/credit/frontier route is excluded, and if *no* free model exists
+        this returns None rather than silently falling back to a paid one — the
+        caller then simply skips escalation. `settings.advisor_model` (substring)
+        is honoured when it matches an allowed candidate.
+        """
+        ex = set(exclude)
+        pool = [m for m in self._models if m.id not in ex and self.available(m.id)]
+        if not pool:
+            pool = [m for m in self._models if m.id not in ex] or list(self._models)
+        if not allow_paid:
+            free_pool = [m for m in pool if not _is_paid_route(m)]
+            if not free_pool:
+                return None  # no free advisor available -> never use paid silently
+            pool = free_pool
+        if not pool:
+            return None
+        ranked = sorted(pool, key=lambda m: self.score(m, ROLE_REASONING), reverse=True)
+        want = (self.s.advisor_model or "").strip().lower()
+        if want:
+            for m in ranked:
+                if want in (m.upstream_id or m.id).lower():
+                    return m
+        return ranked[0]

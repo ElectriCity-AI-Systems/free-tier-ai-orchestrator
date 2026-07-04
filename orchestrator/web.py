@@ -84,6 +84,9 @@ class WebUI:
     def agent_finish(self, summary) -> None:
         self._emit(type="finish", summary=str(summary))
 
+    def advisor(self, task_id, model, detail="") -> None:
+        self._emit(type="advisor", task=str(task_id), model=str(model), detail=str(detail))
+
     def agent_usage(self, requests, cache_hits, models, elapsed,
                     tokens=0, saved_usd=0.0) -> None:
         self._emit(type="usage", requests=requests, cache_hits=cache_hits,
@@ -229,6 +232,11 @@ class App:
                 routing[role] = [m.id for m in self.registry.select(role, n=5)]
             except Exception:
                 routing[role] = []
+        try:  # advisor shown as the free pick; paid escalation stays opt-in only
+            adv = self.registry.select_advisor(allow_paid=False)
+            routing["advisor"] = [adv.id] if adv else []
+        except Exception:
+            routing["advisor"] = []
         tel = self.router.telemetry() if self.router is not None else {}
         return {
             "count": len(models),

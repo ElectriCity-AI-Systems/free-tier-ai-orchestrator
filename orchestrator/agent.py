@@ -74,6 +74,7 @@ class Agent:
         self.toolbox = toolbox
         self.root = root or os.getcwd()
         self.messages: List[dict] = [{"role": "system", "content": self._system()}]
+        self._advises = 0  # advisor escalations used this session
 
     def _system(self) -> str:
         return _SYSTEM_TEMPLATE.format(cwd=self.root, tools=self.toolbox.spec())
@@ -170,6 +171,7 @@ class Agent:
         verified_once = False
         invalid = 0
         nudged_progress = False
+        advised_stall = False
         result = None
 
         try:
@@ -213,10 +215,13 @@ class Agent:
                         ok, missing = self._verify(goal, summary)
                         if not ok and step < self.s.max_steps:
                             self.ui.note("Reviewer: not complete yet - continuing.")
+                            hint = self._maybe_advise(
+                                goal, summary, missing or "verifier judged it incomplete")
+                            guidance = ("\nADVISOR GUIDANCE:\n" + hint) if hint else ""
                             self.messages.append({"role": "user", "content":
-                                "A reviewer judged the goal NOT fully met: %s\n"
+                                "A reviewer judged the goal NOT fully met: %s%s\n"
                                 "Keep working with tools; do not finish until resolved."
-                                % (missing or "unspecified gaps")})
+                                % (missing or "unspecified gaps", guidance)})
                             continue
                     self.ui.agent_finish(summary)
                     result = summary
@@ -229,6 +234,19 @@ class Agent:
                 # repeat-loop guard.
                 if sig_counts[sig] >= 5 and not (
                         tool.startswith("browser_") or tool.startswith("web_")):
+                    # One advisor rescue before giving up on a repeating loop.
+                    if not advised_stall:
+                        hint = self._maybe_advise(
+                            goal, "; ".join(log["thoughts"][-3:]),
+                            "stuck repeating action: " + sig)
+                        if hint:
+                            advised_stall = True
+                            sig_counts[sig] = 0
+                            self.messages.append({"role": "user", "content":
+                                "You are stuck repeating the same action. ADVISOR "
+                                "GUIDANCE:\n" + hint + "\nTake a DIFFERENT concrete "
+                                "action now, or finish if the goal is already met."})
+                            continue
                     self.ui.warn("Repeating-action loop detected; stopping.")
                     result = self._graceful_end(log, step, "stuck repeating one action")
                     break
@@ -334,3 +352,26 @@ class Agent:
             return True, ""  # no reviewer available -> don't block finishing
         score, complete, missing = agents.parse_final(text)
         return (complete and score >= self.s.acceptance_threshold), missing
+
+    # -- worker -> advisor escalation ------------------------------------- #
+    def _maybe_advise(self, goal: str, work: str, gap: str) -> str:
+        """Short advisor guidance when stuck/incomplete; '' if none available.
+
+        The advisor is a stronger model chosen under the free/paid policy (free
+        by default; paid only in explicit opt-in-frontier mode). Budget-capped.
+        """
+        if not self.s.advisor_escalation or self._advises >= self.s.max_advisor_consults:
+            return ""
+        try:
+            text, model = self.router.advise(
+                agents.advisor_review_messages(goal, work, gap),
+                temperature=0.2, max_tokens=self.s.max_tokens)
+        except (AuthError, BudgetExceeded):
+            raise
+        except OpenRouterError:
+            return ""
+        if not text:
+            return ""  # no advisor available -> skip; never a silent paid call
+        self._advises += 1
+        self.ui.advisor("goal", model)
+        return text.strip()

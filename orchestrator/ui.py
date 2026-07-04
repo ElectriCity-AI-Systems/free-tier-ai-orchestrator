@@ -140,6 +140,11 @@ class UI:
         self._print("   %s %s failed: %s" % (
             self._c("✗", "red"), task.id, str(error)[:200]))
 
+    def advisor(self, task_id, model: str, detail: str = "") -> None:
+        self._print("   %s advisor consulted for %s via %s%s" % (
+            self._c("★", "magenta"), task_id, self._c(model, "dim"),
+            (" — " + detail) if detail else ""))
+
     def note(self, text: str) -> None:
         self._print(self._c("  • " + text, "dim"))
 

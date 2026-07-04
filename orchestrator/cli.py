@@ -84,6 +84,16 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Don't run the cross-model check before finishing.")
     a.add_argument("--role", choices=[ROLE_REASONING, ROLE_CODER, ROLE_GENERAL],
                    default=None, help="Driver role for the agent (default reasoning).")
+    a.add_argument("--advisor-mode",
+                   choices=["default-free", "free-only", "opt-in-frontier"], default=None,
+                   help="Where the escalation advisor may come from: default-free "
+                        "(strongest FREE model, the default), free-only (strictly free), or "
+                        "opt-in-frontier (a paid frontier model ONLY with a key and without "
+                        "--free-only; never silent).")
+    a.add_argument("--advisor-model", default=None, metavar="ID",
+                   help="Prefer this model id (substring) as the advisor when available.")
+    a.add_argument("--no-advisor", action="store_true",
+                   help="Disable worker->advisor escalation entirely.")
 
     g = p.add_argument_group("godmode mode")
     g.add_argument("--godmode", action="store_true",
@@ -169,6 +179,12 @@ def _settings_from_args(args) -> Settings:
         s.auto_approve = True
     if args.role is not None:
         s.agent_role = args.role
+    if args.advisor_mode is not None:
+        s.advisor_mode = args.advisor_mode
+    if args.advisor_model is not None:
+        s.advisor_model = args.advisor_model.strip()
+    if args.no_advisor:
+        s.advisor_escalation = False
     # godmode
     if args.godmode_width is not None:
         s.godmode_width = max(1, args.godmode_width)
@@ -293,6 +309,9 @@ def _run_pipeline(args, settings, client, registry, ui) -> int:
     ui.summary(result["score"], result["requests"], result["elapsed"],
                result["models_used"], result["status"],
                tokens=result.get("tokens_out", 0), saved_usd=result.get("saved_usd", 0.0))
+    if result.get("advisor_consults"):
+        ui.note("Advisor escalations: %d (%s mode)" % (
+            result["advisor_consults"], settings.advisor_mode))
     if result["missing"] and result["score"] < settings.acceptance_threshold:
         ui.warn("Not fully verified. Outstanding: " + result["missing"][:300])
     _maybe_write(ui, settings, result["deliverable"])

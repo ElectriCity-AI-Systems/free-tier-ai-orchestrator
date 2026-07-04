@@ -66,6 +66,7 @@ class ModelRouter:
         self.tokens_in = 0
         self.tokens_out = 0
         self.saved_usd = 0.0        # estimated, vs a frontier baseline (free calls only)
+        self.advisor_consults = 0   # times an escalation advisor answered
 
     # -- telemetry --------------------------------------------------------- #
     @staticmethod
@@ -214,3 +215,39 @@ class ModelRouter:
         except OpenRouterError:
             self.registry.penalize(model_id)
         return None
+
+    def advise(self, messages: List[dict], temperature: float = 0.2,
+               max_tokens: Optional[int] = None) -> Tuple[Optional[str], str]:
+        """Consult the escalation advisor once; returns (text, model_id) or (None, "").
+
+        Enforces the advisor policy: a paid/frontier model is tried ONLY in
+        opt-in-frontier mode with a key present and --free-only off. Otherwise the
+        advisor is the strongest FREE model, and if none is available escalation is
+        skipped — there is never a silent paid call.
+        """
+        allow_paid = (self.s.advisor_mode == "opt-in-frontier") and not self.s.free_only
+        tried: set = set()
+        for _ in range(3):
+            model = self.registry.select_advisor(exclude=tried, allow_paid=allow_paid)
+            if model is None:
+                return None, ""
+            tried.add(model.id)
+            started = time.monotonic()
+            try:
+                usage: dict = {}
+                text = self.client.chat(model.id, messages, temperature, max_tokens,
+                                        usage=usage)
+                latency = time.monotonic() - started
+                p_tok, c_tok = self._tokens_from(usage, messages, text)
+                self.registry.reward(model.id, latency=latency, tokens=c_tok)
+                self._account(p_tok, c_tok, _is_paid_route(model))
+                self.models_used.append(model.id)
+                self.advisor_consults += 1
+                return text, model.id
+            except (AuthError, RateLimited, ModelUnavailable, TransientError) as exc:
+                self.registry.penalize(model.id, getattr(exc, "retry_after", None), hard=True)
+            except BudgetExceeded:
+                raise
+            except OpenRouterError:
+                self.registry.penalize(model.id)
+        return None, ""
