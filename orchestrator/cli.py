@@ -42,8 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
         epilog="Set one or more provider keys in your environment or a .env file "
                "(OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, "
                "PERPLEXITY_API_KEY, GEMINI_API_KEY, HUGGINGFACE_API_KEY, "
-               "TOGETHER_API_KEY, FIREWORKS_API_KEY, REPLICATE_API_TOKEN; "
-               "local Oobabooga uses --providers oobabooga).",
+               "TOGETHER_API_KEY, FIREWORKS_API_KEY, REPLICATE_API_TOKEN).",
     )
     p.add_argument("goal", nargs="*", help="Goal to run once; omit for an interactive shell.")
     p.add_argument("--version", action="version", version="ofo " + __version__)
@@ -140,6 +139,38 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Comma-separated provider allow-list (default: all keyed providers).")
     s.add_argument("--free-only", action="store_true",
                    help="Use ONLY zero-price / free-API-tier models — never spend paid credits.")
+    s.add_argument("--max-zero-cost-performance", action="store_true",
+                   help="Audit and prefer legitimate zero-cost sources: provider free tiers, "
+                        "OpenRouter :free routes, and capped promo credits.")
+    s.add_argument("--show-zero-cost-sources", action="store_true",
+                   help="Show confirmed free-tier, OpenRouter :free, promo-credit, "
+                        "and excluded paid desired routes, then exit.")
+    s.add_argument("--probe-gemini-free-tier", action="store_true",
+                   help="Inspect Gemini catalogue free-tier metadata and send one tiny "
+                        "generateContent probe to stable Gemini 2.5 Pro; HTTP 200 "
+                        "activates it as the quota-limited free-tier Pro brain.")
+    s.add_argument("--show-gemini-free-tier", action="store_true",
+                   help="Show Gemini free-tier and excluded Pro status, then exit.")
+    s.add_argument("--probe-provider-credits", action="store_true",
+                   help="Check configured promo-credit policy metadata without enabling spend.")
+    s.add_argument("--probe-openrouter-free-families", action="store_true",
+                   help="Target-probe desired OpenRouter :free families in addition to /models.")
+    s.add_argument("--allow-promo-credits", action="store_true",
+                   help="Allow explicitly capped promotional/trial credit routes. Requires "
+                        "positive --promo-credit-* caps and provider allow-list.")
+    s.add_argument("--promo-credit-budget-usd", type=float, default=None,
+                   help="Hard promotional-credit budget cap in USD metadata (must be >0 to enable).")
+    s.add_argument("--promo-credit-max-calls", type=int, default=None,
+                   help="Hard maximum calls for promotional-credit providers (must be >0 to enable).")
+    s.add_argument("--promo-credit-max-tokens", type=int, default=None,
+                   help="Hard maximum reserved tokens for promotional-credit providers (must be >0).")
+    s.add_argument("--promo-credit-provider", default=None,
+                   help="Comma-separated promotional-credit provider allow-list: "
+                        "openai,anthropic,deepseek,kimi.")
+    s.add_argument("--pro-quota-strategy",
+                   choices=["conserve", "balanced", "aggressive"], default=None,
+                   help="How sparingly to use scarce Pro/free-tier brain models "
+                        "(default conserve).")
     s.add_argument("--auto-free-team", action="store_true",
                    help="Build the dynamic Top-N free/free-tier collaboration team "
                         "(default behaviour; use with --show-model-team to inspect it).")
@@ -249,6 +280,45 @@ def _settings_from_args(args) -> Settings:
         s.enable_stats = False
     if args.free_only:
         s.free_only = True
+    if args.max_zero_cost_performance:
+        s.max_zero_cost_performance = True
+        s.probe_openrouter_free_families = True
+        s.probe_gemini_free_tier = True
+    if args.probe_gemini_free_tier:
+        s.probe_gemini_free_tier = True
+    if args.show_gemini_free_tier:
+        s.show_gemini_free_tier = True
+        s.probe_gemini_free_tier = True
+    if args.probe_provider_credits:
+        s.probe_provider_credits = True
+    if args.probe_openrouter_free_families:
+        s.probe_openrouter_free_families = True
+    if args.allow_promo_credits or os.environ.get("OFO_ALLOW_PROMO_CREDITS", "").lower() in (
+            "1", "true", "yes", "on"):
+        s.allow_promo_credits = True
+    budget = (args.promo_credit_budget_usd if args.promo_credit_budget_usd is not None
+              else os.environ.get("OFO_PROMO_CREDIT_BUDGET_USD", "0"))
+    calls = (args.promo_credit_max_calls if args.promo_credit_max_calls is not None
+             else os.environ.get("OFO_PROMO_CREDIT_MAX_CALLS", "0"))
+    tokens = (args.promo_credit_max_tokens if args.promo_credit_max_tokens is not None
+              else os.environ.get("OFO_PROMO_CREDIT_MAX_TOKENS", "0"))
+    try:
+        s.promo_credit_budget_usd = max(0.0, float(budget or 0.0))
+    except (TypeError, ValueError):
+        s.promo_credit_budget_usd = 0.0
+    try:
+        s.promo_credit_max_calls = max(0, int(calls or 0))
+    except (TypeError, ValueError):
+        s.promo_credit_max_calls = 0
+    try:
+        s.promo_credit_max_tokens = max(0, int(tokens or 0))
+    except (TypeError, ValueError):
+        s.promo_credit_max_tokens = 0
+    s.promo_credit_provider = (args.promo_credit_provider
+                               if args.promo_credit_provider is not None
+                               else os.environ.get("OFO_PROMO_CREDIT_PROVIDER", "")).strip()
+    if args.pro_quota_strategy is not None:
+        s.pro_quota_strategy = args.pro_quota_strategy
     if args.auto_free_team:
         s.auto_free_team = True
     if args.team_size is not None:
@@ -296,7 +366,6 @@ def _require_key(ui: UI, providers: str = "") -> bool:
     ui.note("  OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY,")
     ui.note("  PERPLEXITY_API_KEY, GEMINI_API_KEY, HUGGINGFACE_API_KEY,")
     ui.note("  TOGETHER_API_KEY, FIREWORKS_API_KEY, REPLICATE_API_TOKEN")
-    ui.note("For local Oobabooga only: use --providers oobabooga.")
     return False
 
 
@@ -448,12 +517,13 @@ def _run_godmode(args, settings, client, registry, ui) -> int:
 
 
 def _run_model_team(args, settings, client, registry, ui) -> int:
-    from .team import build_team, format_team
+    from .team import build_team, format_free_candidates, format_team
     team = build_team(registry, settings, size=settings.team_size,
                       probe=settings.refresh_model_team, client=client, ui=ui)
     ui.plain(format_team(team))
-    if not moonshot_kimi_free_ids(registry.models):
-        ui.note(MOONSHOT_KIMI_ABSENT_NOTE)
+    if getattr(args, "explain_model_selection", False):
+        ui.plain(format_free_candidates(registry, settings, explain=True,
+                                        size=settings.team_size))
     if not team.members:
         ui.error("No healthy free/free-tier model is available. Add a free provider "
                  "key, refresh provider access, or retry later.")
@@ -468,6 +538,12 @@ def _run_free_candidates(args, settings, registry, ui) -> int:
         explain=bool(args.explain_model_selection),
         size=settings.team_size,
     ))
+    return 0
+
+
+def _run_zero_cost_sources(args, settings, registry, ui) -> int:
+    from .team import format_zero_cost_sources
+    ui.plain(format_zero_cost_sources(registry, settings))
     return 0
 
 
@@ -612,6 +688,9 @@ def main(argv=None) -> int:
 
     leaderboard = _setup_stats(settings, registry)
 
+    if args.show_zero_cost_sources or args.show_gemini_free_tier:
+        return _run_zero_cost_sources(args, settings, registry, ui)
+
     free_routes = [m for m in registry.models if not _is_paid_route(m)]
     if not free_routes:
         ui.error("No verified no-cost/free-tier worker model is available. "
@@ -624,7 +703,7 @@ def main(argv=None) -> int:
         ui.note("Wait for provider cooldowns to clear, refresh the model team, or add "
                 "another free provider.")
         return 1
-    if not moonshot_kimi_free_ids(registry.models):
+    if not args.show_model_team and not moonshot_kimi_free_ids(registry.models):
         ui.note(MOONSHOT_KIMI_ABSENT_NOTE)  # no invented ids; OpenRouter moonshotai/*:free counts
 
     if args.list_models:

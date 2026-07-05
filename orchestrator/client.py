@@ -21,9 +21,10 @@ from .config import (ANTHROPIC_BASE_URL, APP_REFERER, APP_TITLE,
                      FIREWORKS_BASE_URL, GEMINI_BASE_URL,
                      HUGGINGFACE_BASE_URL, KEYLESS_PROVIDERS,
                      MOONSHOT_BASE_URL, OPENAI_BASE_URL, OPENROUTER_BASE_URL,
-                     PERPLEXITY_BASE_URL, PROVIDER_ENV, PROVIDER_KEY_ENVS,
-                     PROVIDER_ORDER, REPLICATE_BASE_URL, Settings,
-                     TOGETHER_BASE_URL)
+                     OPENROUTER_DESIRED_FREE_IDS,
+                     OPENROUTER_DESIRED_FREE_PATTERNS, PERPLEXITY_BASE_URL,
+                     PROVIDER_ENV, PROVIDER_KEY_ENVS, PROVIDER_ORDER,
+                     REPLICATE_BASE_URL, Settings, TOGETHER_BASE_URL)
 
 
 # --------------------------------------------------------------------------- #
@@ -71,16 +72,12 @@ PROVIDER_BASE_URLS = {
     "gemini": GEMINI_BASE_URL,
     "moonshot": MOONSHOT_BASE_URL,
     "replicate": REPLICATE_BASE_URL,
-    "oobabooga": os.environ.get(
-        "OOBABOOGA_BASE_URL",
-        os.environ.get("OOBA_BASE_URL", "http://127.0.0.1:5000/v1"),
-    ).rstrip("/"),
 }
 
 
 OPENAI_COMPATIBLE = {
     "openrouter", "openai", "fireworks", "together", "huggingface",
-    "oobabooga", "moonshot",
+    "moonshot",
 }
 
 
@@ -155,9 +152,6 @@ FALLBACK_MODELS: Dict[str, Sequence[Tuple[str, int, str]]] = {
     "replicate": (
         ("deepseek-ai/deepseek-r1", 160000, "DeepSeek R1"),
         ("meta/meta-llama-3-70b-instruct", 8192, "Llama 3 70B Instruct"),
-    ),
-    "oobabooga": (
-        ("local-model", 8192, "Oobabooga local model"),
     ),
 }
 
@@ -328,6 +322,56 @@ def _zero_price_openrouter_model(model_id: str, meta: dict) -> bool:
     return prompt == 0.0 and completion == 0.0
 
 
+_CHINESE_FRONTIER_HINTS = (
+    "z-ai", "zai-org", "glm", "chatglm", "qwen", "deepseek",
+    "moonshot", "kimi", "minimax",
+)
+
+
+_PROMO_PROVIDER_ALIASES = {
+    "claude": "anthropic",
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "deepseek": "deepseek",
+    "kimi": "moonshot",
+    "moonshot": "moonshot",
+}
+
+
+def _desired_chinese_frontier_model(model_id: str) -> bool:
+    mid = (model_id or "").lower()
+    return any(h in mid for h in _CHINESE_FRONTIER_HINTS)
+
+
+def _promo_provider_allowed(settings: Settings, provider: str) -> bool:
+    """Explicit gate for promotional/trial-credit routes.
+
+    A normal API key is not enough. The user must opt in and set positive hard
+    call/token/budget caps, and the provider must be named in the allow-list.
+    Auto-recharge is never touched by this code.
+    """
+    if not getattr(settings, "allow_promo_credits", False):
+        return False
+    if (float(getattr(settings, "promo_credit_budget_usd", 0.0) or 0.0) <= 0.0
+            or int(getattr(settings, "promo_credit_max_calls", 0) or 0) <= 0
+            or int(getattr(settings, "promo_credit_max_tokens", 0) or 0) <= 0):
+        return False
+    raw = str(getattr(settings, "promo_credit_provider", "") or "").strip().lower()
+    if not raw:
+        return False
+    allowed = {
+        _PROMO_PROVIDER_ALIASES.get(part.strip(), part.strip())
+        for part in raw.split(",") if part.strip()
+    }
+    canonical = _PROMO_PROVIDER_ALIASES.get(provider.lower(), provider.lower())
+    return canonical in allowed
+
+
+def _promo_free_kind(settings: Settings, provider: str,
+                     default: str = "credits") -> str:
+    return "promo_credit" if _promo_provider_allowed(settings, provider) else default
+
+
 def _best_context(meta: dict) -> int:
     candidates = [
         meta.get("context_length"),
@@ -449,6 +493,7 @@ class OpenAICompatibleProvider(ProviderAdapter):
 
     def list_models(self) -> List[dict]:
         models: List[dict] = []
+        provider_free_kind = _promo_free_kind(self.owner.s, self.name, self.free_kind)
         try:
             data = self._json_request(self._models_url(), headers=self._headers())
             rows = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
@@ -461,12 +506,19 @@ class OpenAICompatibleProvider(ProviderAdapter):
                     mid = item.get("id") or item.get("name") or item.get("model")
                     if not mid or not _chatlike_model(str(mid), item):
                         continue
-                    if self.name == "openrouter" and not _zero_price_openrouter_model(str(mid), item):
-                        continue
                     pricing = item.get("pricing", {}) or {}
-                    free_kind = self.free_kind
+                    free_kind = provider_free_kind
                     if self.name == "openrouter":
-                        free_kind = "zero"
+                        if _zero_price_openrouter_model(str(mid), item):
+                            free_kind = "zero"
+                        elif _desired_chinese_frontier_model(str(mid)):
+                            # Keep desired Chinese/open-frontier paid routes
+                            # visible for diagnostics only. The registry records
+                            # them as excluded and never selects them for
+                            # --free-only / automatic workers.
+                            free_kind = "paid"
+                        else:
+                            continue
                     models.append(_normal_model(
                         self.name, str(mid),
                         item.get("display_name") or item.get("name") or str(mid),
@@ -484,10 +536,10 @@ class OpenAICompatibleProvider(ProviderAdapter):
                 if mid not in seen:
                     models.append(_normal_model(
                         self.name, mid, name, ctx,
-                        free_kind=("zero" if self.name == "openrouter" else self.free_kind),
+                        free_kind=("zero" if self.name == "openrouter" else provider_free_kind),
                     ))
         if not models and self.name != "openrouter":
-            models = _fallback_catalogue(self.name, self.free_kind)
+            models = _fallback_catalogue(self.name, provider_free_kind)
         return models[:self.owner.s.provider_model_limit]
 
     def chat_once(self, upstream_model: str, messages: List[dict],
@@ -572,6 +624,91 @@ class FireworksProvider(OpenAICompatibleProvider):
         return models
 
 
+class OpenRouterProvider(OpenAICompatibleProvider):
+    """OpenRouter catalogue plus optional targeted desired-:free probes.
+
+    The regular catalogue remains the source of truth. When the zero-cost
+    performance scan is requested, we also probe a short list of known desired
+    `:free` ids because OpenRouter catalogue pagination/search can occasionally
+    hide a new route from the first broad response.
+    """
+
+    def _target_metadata_urls(self, model_id: str) -> List[str]:
+        quoted = urllib.parse.quote(model_id, safe="")
+        query = urllib.parse.urlencode({"id": model_id})
+        return [
+            self.base_url + "/models/" + quoted,
+            self.base_url + "/models?" + query,
+        ]
+
+    def _rows_from_payload(self, data) -> List[dict]:
+        if isinstance(data, dict):
+            rows = data.get("data", data.get("models", data))
+            if isinstance(rows, dict) and rows.get("id"):
+                return [rows]
+            if isinstance(rows, dict):
+                return list(rows.values())
+            if isinstance(rows, list):
+                return rows
+        if isinstance(data, list):
+            return data
+        return []
+
+    def _targeted_model(self, model_id: str) -> Optional[dict]:
+        for url in self._target_metadata_urls(model_id):
+            try:
+                data = self._json_request(url, headers=self._headers())
+            except OpenRouterError:
+                # Missing targeted ids are expected; report them in
+                # --show-zero-cost-sources instead of surfacing noisy warnings.
+                continue
+            for item in self._rows_from_payload(data):
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or item.get("name") or item.get("model") or "")
+                if mid != model_id or not _chatlike_model(mid, item):
+                    continue
+                if not _zero_price_openrouter_model(mid, item):
+                    continue
+                return _normal_model(
+                    "openrouter", mid,
+                    item.get("display_name") or item.get("name") or mid,
+                    _best_context(item), pricing=item.get("pricing", {}) or {},
+                    free_kind="zero",
+                )
+        return None
+
+    def _family_pattern_found(self, pattern: str, rows: Sequence[dict]) -> bool:
+        raw_pattern = pattern.lower().replace("*", "")
+        return any(raw_pattern.replace(":free", "") in str(
+            row.get("upstream_id") or row.get("id") or "").lower()
+                   and str(row.get("upstream_id") or row.get("id") or "").lower().endswith(":free")
+                   for row in rows)
+
+    def _append_targeted_free_routes(self, models: List[dict]) -> List[dict]:
+        if not (getattr(self.owner.s, "max_zero_cost_performance", False)
+                or getattr(self.owner.s, "probe_openrouter_free_families", False)):
+            return models
+        seen = {m.get("upstream_id") for m in models}
+        for mid in OPENROUTER_DESIRED_FREE_IDS:
+            if mid in seen:
+                continue
+            found = self._targeted_model(mid)
+            if found is not None:
+                models.append(found)
+                seen.add(mid)
+        # Family patterns are reported from the broad catalogue when present.
+        # There is no reliable wildcard endpoint, so do not invent a model id.
+        for _pattern in OPENROUTER_DESIRED_FREE_PATTERNS:
+            self._family_pattern_found(_pattern, models)
+        return models
+
+    def list_models(self) -> List[dict]:
+        models = super().list_models()
+        models = self._append_targeted_free_routes(models)
+        return models[:self.owner.s.provider_model_limit]
+
+
 class PerplexityProvider(OpenAICompatibleProvider):
     def list_models(self) -> List[dict]:
         # The Sonar chat API has a compact, curated model set. Prefer explicit
@@ -589,6 +726,7 @@ class AnthropicProvider(ProviderAdapter):
 
     def list_models(self) -> List[dict]:
         models: List[dict] = []
+        free_kind = _promo_free_kind(self.owner.s, "anthropic", "credits")
         try:
             data = self._json_request(self.base_url + "/models", headers=self._headers())
             rows = data.get("data", []) if isinstance(data, dict) else []
@@ -601,7 +739,7 @@ class AnthropicProvider(ProviderAdapter):
                 models.append(_normal_model(
                     "anthropic", str(mid),
                     item.get("display_name") or item.get("name") or str(mid),
-                    _best_context(item), free_kind="credits",
+                    _best_context(item), free_kind=free_kind,
                 ))
         except AuthError:
             raise
@@ -614,9 +752,9 @@ class AnthropicProvider(ProviderAdapter):
             for mid, ctx, name in extra:
                 if mid not in seen:
                     models.append(_normal_model(
-                        "anthropic", mid, name, ctx, free_kind="credits"))
+                        "anthropic", mid, name, ctx, free_kind=free_kind))
         if not models:
-            models = _fallback_catalogue("anthropic", "credits")
+            models = _fallback_catalogue("anthropic", free_kind)
         return models[:self.owner.s.provider_model_limit]
 
     @staticmethod
@@ -680,6 +818,18 @@ class AnthropicProvider(ProviderAdapter):
         return text
 
 
+# Reachability-probe budget for allow-listed Gemini Pro models. Thinking models
+# spend output tokens on reasoning first, so a tiny cap (the old 8) comes back
+# as finishReason=MAX_TOKENS with empty text even when the route works; give the
+# probe real room and treat that truncated answer as reachable, not as failure.
+GEMINI_PRO_PROBE_MAX_TOKENS = 64
+# Only the stable Gemini 2.5 Pro id may be activated by a reachability probe:
+# Google's API free tier is documented to include it (quota-limited). Preview/
+# experimental Pro ids (e.g. gemini-3.1-pro-preview) still require explicit
+# free-tier / zero-price metadata and are never probe-activated.
+GEMINI_PRO_PROBE_ALLOWED = ("gemini-2.5-pro",)
+
+
 class GeminiProvider(ProviderAdapter):
     def _model_allowed(self, upstream_id: str, meta: dict) -> bool:
         mid = upstream_id.lower()
@@ -688,9 +838,89 @@ class GeminiProvider(ProviderAdapter):
             return False
         if "aqa" in mid or "-live" in mid or any(x in mid for x in _NON_CHAT_HINTS):
             return False
-        # Gemini's free API tier is model-specific. Keep the default conservative
-        # and route to Flash-family models unless the user overrides GEMINI_MODELS.
-        return "flash" in mid
+        # Gemini's API free tier is model-specific. Flash-family API models are
+        # treated as free-tier; Pro-family models require explicit free-tier or
+        # zero-pricing metadata. AI Studio UI visibility alone is not enough.
+        if "flash" in mid:
+            return True
+        if "pro" in mid:
+            return self._free_tier_verified(meta)
+        return False
+
+    @staticmethod
+    def _free_tier_verified(meta: dict) -> bool:
+        for key in ("freeTier", "free_tier", "isFreeTier", "is_free_tier",
+                    "noCost", "no_cost", "freeApiTier", "apiFreeTier"):
+            if bool(meta.get(key)):
+                return True
+        pricing = meta.get("pricing", {}) or {}
+        try:
+            prompt = float(pricing.get("prompt", pricing.get("input", "1")) or 0)
+            completion = float(pricing.get("completion", pricing.get("output", "1")) or 0)
+        except (TypeError, ValueError):
+            return False
+        return prompt == 0.0 and completion == 0.0
+
+    @staticmethod
+    def _pro_probe_eligible(upstream_id: str) -> bool:
+        short = upstream_id.lower().split("/")[-1]
+        return short in GEMINI_PRO_PROBE_ALLOWED
+
+    def _probe_pro_free_tier(self, upstream_model: str) -> dict:
+        """Tiny generateContent probe: does this key reach the Pro route?
+
+        HTTP 200 with usageMetadata/modelVersion counts as reachable even when
+        finishReason=MAX_TOKENS truncated the text (probe_output_truncated);
+        any auth/quota/HTTP error keeps the model unknown-cost and excluded.
+        """
+        url = (self.base_url + "/" + upstream_model + ":generateContent?"
+               + urllib.parse.urlencode({"key": self.api_key}))
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}],
+            "generationConfig": {"temperature": 0.0,
+                                 "maxOutputTokens": GEMINI_PRO_PROBE_MAX_TOKENS},
+        }
+        try:
+            data = self._json_request(url, method="POST", body=body,
+                                      headers={"Content-Type": "application/json"})
+        except OpenRouterError as exc:
+            return {"reachable": False, "status": "unreachable",
+                    "error": str(exc)[:200]}
+        if not isinstance(data, dict) or data.get("error"):
+            err = data.get("error") if isinstance(data, dict) else None
+            msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            return {"reachable": False, "status": "unreachable",
+                    "error": str(msg)[:200]}
+        usage = data.get("usageMetadata") or {}
+        version = str(data.get("modelVersion") or "")
+        candidates = data.get("candidates") or []
+        finish = ""
+        text = ""
+        if candidates and isinstance(candidates[0], dict):
+            finish = str(candidates[0].get("finishReason") or "")
+            parts = ((candidates[0].get("content") or {}).get("parts")) or []
+            text = "".join((p.get("text") or "") for p in parts
+                           if isinstance(p, dict)).strip()
+        reachable = bool(usage or version or candidates)
+        truncated = bool(reachable and not text and finish.upper() == "MAX_TOKENS")
+        if not reachable:
+            status = "unreachable (empty response)"
+        elif truncated:
+            status = "reachable (probe_output_truncated)"
+        elif not text:
+            status = "reachable (no probe text)"
+        else:
+            status = "reachable"
+        return {
+            "reachable": reachable,
+            "status": status,
+            "http_status": 200,
+            "service_tier": str(data.get("serviceTier") or "") or "unknown",
+            "model_version": version,
+            "finish_reason": finish,
+            "probe_output_truncated": truncated,
+            "usage_metadata_present": bool(usage),
+        }
 
     def list_models(self) -> List[dict]:
         models: List[dict] = []
@@ -701,7 +931,25 @@ class GeminiProvider(ProviderAdapter):
                 if not isinstance(item, dict):
                     continue
                 upstream = item.get("name", "")
-                if not upstream or not self._model_allowed(upstream, item):
+                if not upstream:
+                    continue
+                if not self._model_allowed(upstream, item):
+                    if "pro" in upstream.lower():
+                        row = _normal_model(
+                            "gemini", upstream,
+                            item.get("displayName") or upstream,
+                            _best_context(item),
+                            free_kind="unknown",
+                        )
+                        if (getattr(self.owner.s, "probe_gemini_free_tier", False)
+                                and self._pro_probe_eligible(upstream)):
+                            probe = self._probe_pro_free_tier(upstream)
+                            row["probe"] = probe
+                            if probe.get("reachable"):
+                                # HTTP 200 on this key: treat as the documented
+                                # quota-limited free API tier for 2.5 Pro.
+                                row["free_kind"] = "free_api"
+                        models.append(row)
                     continue
                 models.append(_normal_model(
                     "gemini", upstream,
@@ -857,6 +1105,9 @@ class OpenRouterClient:
         self.request_count = 0
         self.provider_errors: Dict[str, str] = {}
         self.adapters = self._build_adapters()
+        self._promo_lock = threading.Lock()
+        self._promo_calls: Dict[str, int] = {}
+        self._promo_tokens_reserved: Dict[str, int] = {}
 
     def _build_adapters(self) -> Dict[str, ProviderAdapter]:
         keys = dict(self.s.provider_api_keys or {})
@@ -881,6 +1132,8 @@ class OpenRouterClient:
             base_url = PROVIDER_BASE_URLS[provider]
             if provider == "fireworks":
                 adapters[provider] = FireworksProvider(self, provider, key, base_url)
+            elif provider == "openrouter":
+                adapters[provider] = OpenRouterProvider(self, provider, key, base_url, "zero")
             elif provider == "anthropic":
                 adapters[provider] = AnthropicProvider(self, provider, key, base_url)
             elif provider == "perplexity":
@@ -890,14 +1143,40 @@ class OpenRouterClient:
             elif provider == "replicate":
                 adapters[provider] = ReplicateProvider(self, provider, key, base_url)
             elif provider in OPENAI_COMPATIBLE:
-                if provider == "openrouter":
-                    free_kind = "zero"
-                elif provider in KEYLESS_PROVIDERS:
+                if provider in KEYLESS_PROVIDERS:
                     free_kind = "local"
                 else:
                     free_kind = "credits"
                 adapters[provider] = OpenAICompatibleProvider(self, provider, key, base_url, free_kind)
         return adapters
+
+    def _reserve_promo_credit(self, provider: str, messages: List[dict],
+                              max_tokens: int) -> None:
+        if not _promo_provider_allowed(self.s, provider):
+            return
+        prompt_chars = 0
+        for msg in messages:
+            content = msg.get("content", "")
+            if not isinstance(content, str):
+                content = json.dumps(content, ensure_ascii=False)
+            prompt_chars += len(content)
+        estimated = max(1, prompt_chars // 4) + max(1, int(max_tokens or self.s.max_tokens))
+        max_calls = int(getattr(self.s, "promo_credit_max_calls", 0) or 0)
+        max_tokens_total = int(getattr(self.s, "promo_credit_max_tokens", 0) or 0)
+        with self._promo_lock:
+            calls = self._promo_calls.get(provider, 0)
+            tokens = self._promo_tokens_reserved.get(provider, 0)
+            if calls >= max_calls:
+                raise BudgetExceeded(
+                    "Promotional credit call cap reached for %s (%d calls)." %
+                    (provider, max_calls))
+            if tokens + estimated > max_tokens_total:
+                raise BudgetExceeded(
+                    "Promotional credit token cap would be exceeded for %s "
+                    "(reserved %d + estimated %d > cap %d)." %
+                    (provider, tokens, estimated, max_tokens_total))
+            self._promo_calls[provider] = calls + 1
+            self._promo_tokens_reserved[provider] = tokens + estimated
 
     def enabled_provider_names(self) -> List[str]:
         return [p for p in PROVIDER_ORDER if p in self.adapters]
@@ -958,6 +1237,7 @@ class OpenRouterClient:
 
         temp = self.s.temperature if temperature is None else temperature
         out_tokens = self.s.max_tokens if max_tokens is None else max_tokens
+        self._reserve_promo_credit(provider, messages, out_tokens)
         last_transient: Optional[OpenRouterError] = None
 
         for attempt in range(self.s.max_retries + 1):

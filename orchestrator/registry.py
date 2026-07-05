@@ -79,6 +79,7 @@ QUALITY_TABLE = [
     ("llama-4", 88, {ROLE_GENERAL, ROLE_REASONING}),
     ("llama-3.3-70b", 86, {ROLE_GENERAL, ROLE_REASONING}),
     ("qwq", 87, {ROLE_REASONING}),
+    ("gemini-2.5-pro", 93, {ROLE_GENERAL, ROLE_REASONING, ROLE_CODER}),
     ("gemini-2.5-flash-lite", 87, {ROLE_GENERAL, ROLE_REASONING, ROLE_CODER}),
     ("gemini-2.5-flash", 88, {ROLE_GENERAL, ROLE_REASONING, ROLE_CODER}),
     ("gemini-2.0-flash", 86, {ROLE_GENERAL}),
@@ -102,6 +103,13 @@ DEFAULT_SCORE = 60
 # escalating to paid only as a fallback.
 DREAM_TEAM_FAMILIES = ("gpt", "claude", "gemini", "kimi", "moonshot")
 _PAID_DIRECT_PROVIDERS = ("openai", "anthropic")
+_PAID_DESIRED_PROVIDER_FAMILIES = {
+    "openai": "OpenAI",
+    "anthropic": "Claude/Anthropic",
+    "gemini": "Gemini",
+    "moonshot": "Kimi/Moonshot",
+    "deepseek": "DeepSeek",
+}
 DREAM_TEAM_PAID_PENALTY = 15.0
 FREE_TIER_SELECTION_POLICY = (
     "paid-provider free-tier preferred first, then verified free routes"
@@ -114,9 +122,17 @@ FREE_CLASSIFICATION_TIERS = {
     1: "Tier 1 paid-provider free-tier / quota-limited",
     2: "Tier 2 verified free",
     3: "Tier 3 OpenRouter :free",
-    4: "Tier 4 open/free weights",
+    4: "Tier 4 hosted open/no-cost routes",
     5: "Tier 5 router fallback / degraded",
 }
+
+CHINESE_FRONTIER_FAMILIES = [
+    ("GLM", ("z-ai", "zai-org", "glm", "chatglm")),
+    ("Qwen", ("qwen",)),
+    ("DeepSeek", ("deepseek",)),
+    ("Kimi/Moonshot", ("moonshot", "kimi")),
+    ("MiniMax", ("minimax",)),
+]
 
 # Capability hints derived straight from the model id, so unknown but
 # clearly-named models still get routed sensibly.
@@ -187,14 +203,14 @@ def _catalogue_free_kind(model: dict) -> str:
 
 def _is_free(model: dict) -> bool:
     return _catalogue_free_kind(model) in (
-        "zero", "free_api", "local", "open", "no_cost", "credits")
+        "zero", "free_api", "open", "no_cost", "credits", "promo_credit")
 
 
 def _is_paid_route(m) -> bool:
     """Best-effort: does actually *using* this model cost money?
 
     Unknown / credit-backed / frontier routes are treated as paid. Only explicit
-    zero-price, free-API-tier, or local routes are considered free for automatic
+    zero-price or free-API-tier routes are considered free for automatic
     worker/team selection. This is intentionally conservative: provider
     catalogues are the source of truth, and an unknown cost is not silently
     assumed to be free.
@@ -202,9 +218,9 @@ def _is_paid_route(m) -> bool:
     if m.provider in _PAID_DIRECT_PROVIDERS:
         return True
     kind = getattr(m, "free_kind", "") or ""
-    if kind in ("zero", "free_api", "local", "open", "no_cost"):
+    if kind in ("zero", "free_api", "open", "no_cost"):
         return False
-    if kind in ("credits", "paid", "frontier", "unknown", ""):
+    if kind in ("credits", "promo_credit", "paid", "frontier", "unknown", "local", ""):
         return True
     return True
 
@@ -233,9 +249,26 @@ def free_classification_tier(m) -> int:
         return 1
     if kind == "zero":
         return 3 if provider == "openrouter" else 2
-    if kind in ("local", "open", "no_cost"):
+    if kind in ("open", "no_cost"):
         return 4
     return 99
+
+
+def zero_cost_source_class(m) -> str:
+    """High-level source category for max-zero-cost reporting."""
+    kind = _model_value(m, "free_kind").lower()
+    provider = _model_value(m, "provider").lower()
+    if kind == "free_api":
+        return "confirmed_free_tier"
+    if kind == "zero" and provider == "openrouter":
+        return "openrouter_free"
+    if kind == "promo_credit":
+        return "promotional_credit"
+    if _is_paid_route(m):
+        return "paid_desired_excluded"
+    if kind in ("zero", "open", "no_cost"):
+        return "verified_free"
+    return "unknown-cost"
 
 
 def free_classification_tier_label(m) -> str:
@@ -250,9 +283,56 @@ def free_tier_preference_bonus(m) -> float:
         1: 9.0,     # paid-provider free tier / quota-limited
         2: 6.0,     # verified zero-cost API route
         3: 4.0,     # OpenRouter :free / zero-price route
-        4: 2.0,     # local/open/no-cost route
+        4: 2.0,     # hosted open/no-cost route
         5: -1000.0, # emergency fallback only
     }.get(tier, 0.0)
+
+
+def chinese_frontier_family(m) -> str:
+    raw = ("%s %s %s" % (
+        _model_value(m, "id"), _model_value(m, "upstream_id"),
+        _model_value(m, "name"))).lower()
+    for label, hints in CHINESE_FRONTIER_FAMILIES:
+        if any(h in raw for h in hints):
+            return label
+    return ""
+
+
+def is_glm52(m) -> bool:
+    raw = ("%s %s" % (_model_value(m, "id"), _model_value(m, "upstream_id"))).lower()
+    return any(h in raw for h in ("glm-5.2", "glm-5p2", "glm_5_2"))
+
+
+def chinese_frontier_bonus(m, role: str) -> float:
+    """Preference layer for verified-free Chinese/open frontier families."""
+    family = chinese_frontier_family(m)
+    if not family:
+        return 0.0
+    raw = ("%s %s" % (_model_value(m, "id"), _model_value(m, "upstream_id"))).lower()
+    bonus = 3.0
+    if family == "GLM":
+        bonus = 8.0 if is_glm52(m) else 5.0
+        if role in (ROLE_REASONING, ROLE_GENERAL):
+            bonus += 3.0
+        if role == ROLE_CODER:
+            bonus += 2.0
+    elif family == "Qwen":
+        bonus = 5.0
+        if "coder" in raw or role == ROLE_CODER:
+            bonus += 4.0
+    elif family == "DeepSeek":
+        bonus = 5.0
+        if "r1" in raw or "reason" in raw or role == ROLE_REASONING:
+            bonus += 3.0
+    elif family == "Kimi/Moonshot":
+        bonus = 5.0
+        if "code" in raw or role in (ROLE_CODER, ROLE_REASONING):
+            bonus += 3.0
+    elif family == "MiniMax":
+        bonus = 5.0
+        if "m3" in raw:
+            bonus += 2.0
+    return bonus
 
 
 def latency_score_delta(latency: float, threshold: float) -> float:
@@ -295,15 +375,19 @@ def free_classification(m) -> str:
     if is_router_fallback(m):
         return "router fallback / degraded mode"
     provider = _model_value(m, "provider").lower()
+    kind = _model_value(m, "free_kind").lower()
+    if kind == "promo_credit":
+        return "promotional credit / capped"
     if provider in _PAID_DIRECT_PROVIDERS:
         return "frontier/paid"
-    kind = _model_value(m, "free_kind").lower()
     if kind == "zero":
         return "openrouter :free" if provider == "openrouter" else "free"
     if kind == "free_api":
         return "free-tier / quota-limited"
-    if kind in ("local", "open", "no_cost"):
+    if kind in ("open", "no_cost"):
         return "open/free weights"
+    if kind == "local":
+        return "unknown-cost"
     if kind in ("credits", "paid"):
         return "paid"
     if kind == "frontier":
@@ -360,6 +444,8 @@ class ModelRegistry:
     def __init__(self, settings: Settings):
         self.s = settings
         self._models: List[ModelInfo] = []
+        self._excluded_models: List[dict] = []
+        self._probe_reports: Dict[str, dict] = {}
         self._health: Dict[str, _Health] = {}
         self._lock = threading.Lock()
         self.leaderboard = None  # optional cross-session stats (stats.Leaderboard)
@@ -368,20 +454,27 @@ class ModelRegistry:
     def load(self, client) -> List[ModelInfo]:
         catalogue = client.list_models()
         free: List[ModelInfo] = []
+        self._excluded_models = []
+        self._probe_reports = {}
         for m in catalogue:
             free_kind = _catalogue_free_kind(m)
-            if not _is_free(m):
-                continue
-            if self.s.free_only and free_kind not in (
-                    "zero", "free_api", "local", "open", "no_cost"):
-                continue  # strict free mode: skip credit/unknown/paid models
             mid = m.get("id", "")
             if not mid:
                 continue
+            probe = m.get("probe")
+            if isinstance(probe, dict):
+                self._probe_reports[mid] = dict(probe)
             ctx = m.get("context_length") or (m.get("top_provider", {}) or {}).get("context_length") or 0
             upstream = m.get("upstream_id") or mid
             prefix = mid.split(":", 1)[0] if ":" in mid else ""
             provider = m.get("provider") or (prefix if prefix in PROVIDER_ORDER else "openrouter")
+            if not _is_free(m):
+                self._record_excluded(m, provider, upstream, free_kind)
+                continue
+            if self.s.free_only and free_kind not in (
+                    "zero", "free_api", "open", "no_cost", "promo_credit"):
+                self._record_excluded(m, provider, upstream, free_kind)
+                continue  # strict free mode: skip credit/unknown/paid models
             free.append(ModelInfo(
                 id=mid,
                 name=m.get("name", mid),
@@ -410,6 +503,46 @@ class ModelRegistry:
     def models(self) -> List[ModelInfo]:
         return list(self._models)
 
+    @property
+    def excluded_models(self) -> List[dict]:
+        return list(self._excluded_models)
+
+    @property
+    def probe_reports(self) -> Dict[str, dict]:
+        """Per-model reachability probe results captured during load()."""
+        return dict(self._probe_reports)
+
+    def _record_excluded(self, model: dict, provider: str, upstream: str,
+                         free_kind: str) -> None:
+        probe = {"id": model.get("id", ""), "upstream_id": upstream,
+                 "name": model.get("name", "")}
+        chinese_family = chinese_frontier_family(probe)
+        family = chinese_family or _PAID_DESIRED_PROVIDER_FAMILIES.get(
+            (provider or "").lower(), "")
+        if not family:
+            return
+        if free_kind in ("paid", "credits", "frontier"):
+            reason = ("desired Chinese frontier model excluded: paid hosted route"
+                      if chinese_family
+                      else "desired %s model excluded: paid hosted route" % family)
+        elif free_kind == "unknown":
+            reason = ("desired Chinese frontier model excluded: unknown-cost route"
+                      if chinese_family
+                      else "desired %s model excluded: unknown-cost route" % family)
+        else:
+            reason = ("desired Chinese frontier model excluded: not verified free"
+                      if chinese_family
+                      else "desired %s model excluded: not verified free" % family)
+        self._excluded_models.append({
+            "id": model.get("id", upstream),
+            "provider": provider,
+            "upstream_id": upstream,
+            "name": model.get("name", upstream),
+            "free_kind": free_kind,
+            "family": family,
+            "reason": reason,
+        })
+
     def summary(self) -> str:
         providers = sorted({m.provider for m in self._models})
         return "%d free/free-tier models across %d provider(s): %s" % (
@@ -419,6 +552,7 @@ class ModelRegistry:
     # -- scoring & health -------------------------------------------------- #
     def score(self, m: ModelInfo, role: str) -> float:
         sc = float(m.base_score)
+        sc += chinese_frontier_bonus(m, role)
         sc += min(m.context_length / 10000.0, 12.0)  # up to +12 for big context
         if role in m.tags:
             sc += 8.0
