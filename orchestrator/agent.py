@@ -113,6 +113,20 @@ class Agent:
             return tool + ":" + key[:100]
         return tool
 
+    @staticmethod
+    def _browser_access_blocked(tool: str, observation: str) -> bool:
+        if not (tool.startswith("browser_") or tool.startswith("web_")):
+            return False
+        text = (observation or "").lower()
+        needles = (
+            "host access not granted",
+            "host-zugriff nicht",
+            "website access",
+            "allow website access",
+            "browser-steuerung aktivieren",
+        )
+        return any(n in text for n in needles)
+
     def _reanchor(self) -> str:
         tools = ", ".join(sorted(self.toolbox.names()))
         return ('Your last message was not a single valid JSON action. Reply with '
@@ -282,6 +296,18 @@ class Agent:
                 else:
                     res = self.toolbox.run(tool, args)
                     obs, ok = res.output, res.ok
+
+                if not ok and self._browser_access_blocked(tool, obs):
+                    self.ui.agent_observation(tool, ok, obs)
+                    self.ui.warn("Browser website access is not granted; stopping "
+                                 "so the user can enable host access and retry.")
+                    result = (
+                        "Blocked: browser website access is not granted. Click "
+                        "'Enable browser control' / 'Browser-Steuerung aktivieren' "
+                        "in the extension sidebar, allow website access for the "
+                        "target site, then rerun the task."
+                    )
+                    break
 
                 # ---- bookkeeping ----------------------------------------- #
                 if ok and tool == "read_file" and st:

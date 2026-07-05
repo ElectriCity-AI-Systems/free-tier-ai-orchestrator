@@ -20,8 +20,6 @@ GODMODE_PROVIDERS = [
      "api", "Together OpenAI-compatible API."),
     ("HuggingChat", "HuggingChat", "huggingface", "HUGGINGFACE_API_KEY",
      "api", "Hugging Face router/inference providers."),
-    ("Oobabooga", "Local text-generation-webui", "oobabooga",
-     "optional", "local", "Enable with --providers oobabooga; default base is local."),
     ("Bing", "Microsoft Bing/Copilot web", "-", "-", "webapp-only",
      "No stable public chat API adapter is included."),
     ("Poe", "Quora Poe web", "-", "-", "webapp-only",
