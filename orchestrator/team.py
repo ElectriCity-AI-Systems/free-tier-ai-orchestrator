@@ -42,6 +42,11 @@ from .registry import (CHINESE_FRONTIER_FAMILIES, FREE_CLASSIFICATION_TIERS,
 CHINESE_FRONTIER_MIN_PRESENCE = 2
 CHINESE_FRONTIER_PREFERRED_PRESENCE = 3
 
+# Compact-by-default reporting: --show-model-team/--explain-model-selection
+# previews only this many paid/desired excluded routes ("... and N more");
+# --verbose-model-report prints the full list.
+PAID_DESIRED_EXCLUSION_PREVIEW = 8
+
 # Collaboration roles, each mapped to the registry role used to score/pick it.
 ROLE_SLOTS = [
     ("Lead Planner",        ROLE_REASONING, "decomposes the goal into subtasks"),
@@ -619,7 +624,7 @@ def _candidate_top10_reason(registry, m, selected, team: ModelTeam,
     return "excluded: higher-suitability models or vendor diversity filled the team"
 
 
-def _chinese_frontier_section(registry) -> List[str]:
+def _chinese_frontier_section(registry, verbose: bool = False) -> List[str]:
     free_models = [m for m in registry.models
                    if chinese_frontier_family(m) and not _is_paid_route(m)]
     paid_models = [m for m in registry.models
@@ -640,17 +645,24 @@ def _chinese_frontier_section(registry) -> List[str]:
         lines.append("  found free/free-tier models: none")
     if paid_models or excluded:
         lines.append("  found paid-but-desired models:")
+        entries = []
         seen = set()
         for m in paid_models:
             seen.add(m.id)
-            lines.append("    - %s [%s] excluded: paid hosted route" % (
+            entries.append("    - %s [%s] excluded: paid hosted route" % (
                 m.id, chinese_frontier_family(m)))
         for m in excluded:
             mid = str(m.get("id") or m.get("upstream_id") or "")
-            if mid in seen:
+            if not mid or mid in seen:
                 continue
-            lines.append("    - %s [%s] %s" % (
+            seen.add(mid)
+            entries.append("    - %s [%s] %s" % (
                 mid, m.get("family", "desired"), m.get("reason", "excluded")))
+        cap = len(entries) if verbose else PAID_DESIRED_EXCLUSION_PREVIEW
+        lines.extend(entries[:cap])
+        if len(entries) > cap:
+            lines.append("    - ... and %d more (use --verbose-model-report "
+                         "for the full list)" % (len(entries) - cap))
     else:
         lines.append("  found paid-but-desired models: none")
     if not hosted_glm52:
@@ -685,7 +697,9 @@ def format_free_candidates(registry, settings, explain: bool = False,
     if not ranked:
         lines.append("   no verified free/free-tier candidates are available")
         return "\n".join(lines)
-    lines.extend(_chinese_frontier_section(registry))
+    lines.extend(_chinese_frontier_section(
+        registry,
+        verbose=bool(getattr(settings, "verbose_model_report", False))))
 
     by_tier = {}
     for row in ranked:
@@ -1030,8 +1044,12 @@ def format_team(team: ModelTeam) -> str:
             ", ".join(missing_chinese) if missing_chinese else "none"))
         paid_chinese = zc.get("paid_desired_chinese_excluded") or []
         if paid_chinese:
-            lines.append("   paid desired Chinese models excluded: %s" % ", ".join(
-                sorted({str(row.get("id", "")) for row in paid_chinese})[:8]))
+            paid_ids = sorted({str(row.get("id", "")) for row in paid_chinese})
+            preview = paid_ids[:PAID_DESIRED_EXCLUSION_PREVIEW]
+            suffix = ("; ... and %d more" % (len(paid_ids) - len(preview))
+                      if len(paid_ids) > len(preview) else "")
+            lines.append("   paid desired Chinese models excluded: %s%s"
+                         % (", ".join(preview), suffix))
         else:
             lines.append("   paid desired Chinese models excluded: none")
         promo_bits = []

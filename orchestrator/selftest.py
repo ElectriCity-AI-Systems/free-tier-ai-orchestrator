@@ -1526,6 +1526,58 @@ def _check_chinese_frontier_min_presence():
     assert not any("gpt-oss" in mid for mid in missing), paid_summary
 
 
+def _check_compact_model_report():
+    """Explain output previews only 8 paid desired exclusions by default."""
+    from .team import format_free_candidates, format_zero_cost_sources
+
+    paid_ids = (["z-ai/glm-paid-%02d" % i for i in range(6)]
+                + ["minimax/minimax-paid-%02d" % i for i in range(6)])
+
+    class _ManyPaidClient(FakeClient):
+        def list_models(self):
+            rows = [
+                {"id": "qwen/qwen3-coder:free", "provider": "openrouter",
+                 "upstream_id": "qwen/qwen3-coder:free", "name": "Qwen Coder",
+                 "context_length": 131072,
+                 "pricing": {"prompt": "0", "completion": "0"},
+                 "free_tier": True, "free_kind": "zero"},
+            ]
+            for mid in paid_ids:
+                rows.append({"id": mid, "provider": "openrouter",
+                             "upstream_id": mid, "name": mid,
+                             "context_length": 131072,
+                             "pricing": {"prompt": "0.000001",
+                                         "completion": "0.000002"},
+                             "free_kind": "paid"})
+            return rows
+
+    strict = Settings(api_key="x", free_only=True, min_request_interval=0.0)
+    reg = ModelRegistry(strict)
+    reg.load(_ManyPaidClient())
+    assert len([e for e in reg.excluded_models if e.get("family")]) == 12, \
+        reg.excluded_models
+
+    compact = format_free_candidates(reg, strict)
+    assert paid_ids[0] in compact, compact
+    assert paid_ids[7] in compact, compact
+    assert paid_ids[8] not in compact, compact
+    assert paid_ids[11] not in compact, compact
+    assert ("... and 4 more (use --verbose-model-report for the full list)"
+            in compact), compact
+
+    verbose = Settings(api_key="x", free_only=True, min_request_interval=0.0,
+                       verbose_model_report=True)
+    full = format_free_candidates(reg, verbose)
+    for mid in paid_ids:
+        assert mid in full, (mid, full)
+    assert "--verbose-model-report for the full list" not in full, full
+
+    # The dedicated sources audit stays detailed (40-row cap unchanged).
+    sources = format_zero_cost_sources(reg, strict)
+    for mid in paid_ids:
+        assert mid in sources, (mid, sources)
+
+
 def _check_team_diversity_score_margin():
     """Vendor diversity must not override a much better role fit."""
     from .team import build_team
@@ -1568,9 +1620,10 @@ def _check_cli_candidate_flags():
         "--allow-promo-credits", "--promo-credit-budget-usd", "1",
         "--promo-credit-max-calls", "2", "--promo-credit-max-tokens", "4096",
         "--promo-credit-provider", "openai,anthropic",
-        "--pro-quota-strategy", "balanced"])
+        "--pro-quota-strategy", "balanced", "--verbose-model-report"])
     assert args.show_free_candidates is True
     assert args.explain_model_selection is True
+    assert args.verbose_model_report is True
     assert args.show_zero_cost_sources is True
     assert args.max_zero_cost_performance is True
     assert args.probe_gemini_free_tier is True
@@ -2407,6 +2460,7 @@ def run_self_tests(ui) -> int:
         ("gemini 2.5 pro probe activates pro brain", _check_gemini_pro_probe_activation),
         ("gemini pro brain team role policy", _check_gemini_pro_brain_team_roles),
         ("chinese/open frontier minimum presence", _check_chinese_frontier_min_presence),
+        ("compact model report (top-8 exclusion preview)", _check_compact_model_report),
         ("team diversity respects role score margin", _check_team_diversity_score_margin),
         ("latency-aware primary team selection", _check_latency_aware_selection),
         ("moonshot/kimi discovery diagnostics", _check_moonshot_kimi_diagnostics),

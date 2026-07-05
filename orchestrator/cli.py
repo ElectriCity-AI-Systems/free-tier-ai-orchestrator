@@ -186,6 +186,9 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--explain-model-selection", action="store_true",
                    help="Explain why free/free-tier candidates were selected or excluded "
                         "from the Top-N team.")
+    s.add_argument("--verbose-model-report", action="store_true",
+                   help="Print the full paid/desired excluded-model list in team "
+                        "reports instead of the compact top-8 preview.")
     s.add_argument("--dream-team", action="store_true",
                    help="Focus on the best GPT / Claude / Gemini / Kimi models and let them "
                         "collaborate; free routes first, paid only as fallback "
@@ -321,6 +324,8 @@ def _settings_from_args(args) -> Settings:
         s.pro_quota_strategy = args.pro_quota_strategy
     if args.auto_free_team:
         s.auto_free_team = True
+    if args.verbose_model_report:
+        s.verbose_model_report = True
     if args.team_size is not None:
         s.team_size = max(1, min(10, args.team_size))
     if args.refresh_model_team:

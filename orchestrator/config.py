@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Dict, Optional
 
-# Base URLs are overridable for proxies, gateways or self-hosted compatibles.
+# Base URLs are overridable for official API gateways and compatible hosted APIs.
 OPENROUTER_BASE_URL = os.environ.get(
     "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
 
@@ -57,14 +57,28 @@ PROVIDER_KEY_ENVS = {
     "gemini": "GEMINI_API_KEY",
     "moonshot": "MOONSHOT_API_KEY",
     "replicate": "REPLICATE_API_TOKEN",
-    "oobabooga": "OOBABOOGA_API_KEY",
 }
 PROVIDER_ORDER = (
     "openrouter", "openai", "anthropic", "gemini", "perplexity", "moonshot",
-    "huggingface", "together", "fireworks", "replicate", "oobabooga",
+    "huggingface", "together", "fireworks", "replicate",
 )
-KEYLESS_PROVIDERS = ("oobabooga",)
+KEYLESS_PROVIDERS = ()
 PROVIDER_ENV = "OFO_PROVIDERS"
+
+OPENROUTER_DESIRED_FREE_IDS = (
+    "moonshotai/kimi-k2.6:free",
+    "moonshotai/kimi-k2.7-code:free",
+    "deepseek/deepseek-r1-0528:free",
+    "deepseek/deepseek-chat-v3-0324:free",
+    "qwen/qwen3-coder:free",
+    "qwen/qwen3-next-80b-a3b-instruct:free",
+    "openai/gpt-oss-120b:free",
+    "openai/gpt-oss-20b:free",
+)
+OPENROUTER_DESIRED_FREE_PATTERNS = (
+    "minimax/*:free",
+    "z-ai/glm*:free",
+)
 
 
 def config_home() -> str:
@@ -180,6 +194,18 @@ class Settings:
     refresh_model_team: bool = False  # run lightweight probes before ranking
     model_team_refresh_seconds: int = 900  # rebuild exposed team payloads periodically
     allow_paid_workers: bool = False  # internal safety rail: workers never go paid silently
+    verbose_model_report: bool = False  # full excluded-model lists in team reports
+    max_zero_cost_performance: bool = False
+    probe_gemini_free_tier: bool = False
+    show_gemini_free_tier: bool = False
+    probe_provider_credits: bool = False
+    probe_openrouter_free_families: bool = False
+    allow_promo_credits: bool = False
+    promo_credit_budget_usd: float = 0.0
+    promo_credit_max_calls: int = 0
+    promo_credit_max_tokens: int = 0
+    promo_credit_provider: str = ""
+    pro_quota_strategy: str = "conserve"  # conserve|balanced|aggressive
 
     # --- godmode fanout mode ---
     godmode_width: int = 4            # diverse models to ask in parallel
