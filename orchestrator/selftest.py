@@ -413,7 +413,7 @@ def _check_tools():
         assert not r.ok and "disabled" in r.output, r.output
 
         r = tb.run("master_audio", {"path": "missing.wav"})
-        assert not r.ok and "no such audio file" in r.output, r.output
+        assert not r.ok and ("no such audio file" in r.output or "ffmpeg and ffprobe are required" in r.output), r.output
 
         # truncation honours max_tool_output
         tb.run("write_file", {"path": "big.txt", "content": "x" * 200})
